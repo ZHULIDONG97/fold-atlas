@@ -1,0 +1,270 @@
+"use strict";
+const canvas=document.getElementById("mesh");
+const camera=new FoldView(canvas);
+const menu=document.getElementById("model");
+const hint=document.getElementById("hint");
+const languageButton=document.getElementById("language");
+const editButton=document.getElementById("edit-pattern");
+const editor=new PatternEditor(canvas,activateModel);
+const options=Array.from(menu.options,option=>({option,zh:option.text,en:option.dataset.en}));
+const textByLanguage={
+  zh:{
+    title:"实时折纸",models:"选择折纸构型",reset:"还原构型与视角",exportFile:"导出当前构型为 FOLD",
+    canvas:canvas.getAttribute("aria-label"),fixedPoint:"固定点",panel:"金色面板固定",pin:"仅固定金色节点 P{n}",
+    gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖动白点折叠 · 滑动空白旋转",
+    drag:"正在拖动 P{n}",fixed:"固定节点 P{n}",onPanel:"P{n} 属于固定面板",
+    keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制"
+  },
+  en:{
+    title:"Live origami",models:"Choose an origami model",reset:"Reset model and view",exportFile:"Export current model as FOLD",
+    canvas:"3D origami. Drag a white vertex to fold. Drag the background to rotate or scroll to zoom. With the view focused, use the bracket keys to select a vertex, the arrow keys to move it, and Escape to deselect.",
+    fixedPoint:"Fixed",panel:"Gold panel fixed",pin:"Gold vertex P{n} fixed",
+    gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag a vertex to fold · Swipe background to rotate",
+    drag:"Dragging P{n}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
+    keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction"
+  }
+};
+let language="zh", hintKind="idle", hintNode=0;
+let model, fixedNodes, rows, beta, gesture=null, frame=0;
+
+function showHint(kind="idle",node=0) {
+  hintKind=kind;hintNode=node;
+  if(!model || editor.active) return;
+  const words=textByLanguage[language];
+  if(kind==="idle") {
+    const support=model.fixedFace==null?words.pin.replace("{n}",model.fixedNode):words.panel;
+    hint.textContent=support+" · "+(matchMedia("(pointer:coarse)").matches?words.touch:words.gestures);
+    if (menu.value==="custom" && model.faces.length===1) hint.textContent=draftWords[language].single;
+  } else hint.textContent=words[kind].replace("{n}",node);
+}
+
+function setLanguage(value) {
+  language=value==="en"?"en":"zh";
+  const words=textByLanguage[language],english=language==="en";
+  document.documentElement.lang=english?"en":"zh-CN";
+  document.title="foldatlas · "+words.title;
+  const home=document.getElementById("atlas-home");
+  home.title=english?"Back to the homotopy atlas":"返回同伦图谱";
+  home.setAttribute("aria-label","foldatlas · "+home.title);
+  document.querySelector("main").setAttribute("aria-label",words.title);
+  canvas.setAttribute("aria-label",words.canvas);menu.setAttribute("aria-label",words.models);
+  for(const item of options) {
+    const dof=FOLD_MODELS[item.option.value]?.mobility;
+    item.option.text=item[language]+(dof==null?"":" · "+dof+(english?" DOF":" 自由度"));
+  }
+  for(const [id,label] of [["reset",words.reset],["export",words.exportFile]]) {
+    const button=document.getElementById(id);button.title=label;button.setAttribute("aria-label",label);
+  }
+  languageButton.textContent=english?"中文":"English";languageButton.lang=english?"zh-CN":"en";
+  languageButton.title=english?"切换到中文":"Switch to English";
+  languageButton.setAttribute("aria-label",languageButton.title);
+  camera.fixedPointLabel=words.fixedPoint;
+  editor.language=language;labelDrawingEntry();
+  if (editor.active) editor.update();
+  else {showHint(hintKind,hintNode);camera.draw();}
+}
+
+function labelDrawingEntry() {
+  editButton.querySelector("span").textContent=draftWords[language][menu.value==="custom"?"edit":"drawOwn"];
+}
+function openEditor() {
+  finish();
+  menu.value="custom";
+  model=null;camera.model=null;camera.drawPattern=()=>editor.draw();
+  editButton.hidden=true;
+  document.getElementById("reset").hidden=true;document.getElementById("export").hidden=true;
+  editor.open();
+}
+function activateModel(next) {
+  editor.leave();camera.drawPattern=null;finish();
+  model=next;
+  document.getElementById("reset").hidden=false;document.getElementById("export").hidden=false;
+  editButton.hidden=false;labelDrawingEntry();
+  canvas.setAttribute("aria-label",textByLanguage[language].canvas);
+  fixedNodes=FoldSolver.supportNodes(model);
+  rows=FoldSolver.constraints(model,null);
+  beta=Float64Array.from(model.initialBeta);
+  camera.model=model;
+  camera.points=FoldSolver.coordinates(model,beta);
+  camera.reset();
+  delete canvas.dataset.cursor;
+  showHint();
+}
+function loadModel() {
+  if (menu.value==="custom") openEditor();
+  else activateModel(FOLD_MODELS[menu.value]);
+}
+
+// Drive the picked point toward the cursor in the view plane. The depth component is free.
+// A bounded prediction and the project's LM correction produce each displayed configuration.
+function correctToward(node,target) {
+  const [x,y]=camera.projected[node-1];
+  const dx=target[0]-x, dy=target[1]-y;
+  const distance=Math.hypot(dx,dy);
+  if(distance<.65) return false;
+  const delta=camera.worldDisplacement(dx,dy);
+  const row=model.basis[node-1];
+  const leverage=row.reduce((sum,b)=>sum+b*b,0);
+  if(leverage<1e-12) return false;
+  // Normalize the modal prediction so a given cursor motion has the same units at every node.
+  const increment=model.vertices.map(()=>[0,0,0]);
+  increment[node-1]=delta;
+  let scale=Math.min(1,.14/Math.hypot(...delta))/leverage;
+  for(let retry=0;retry<3;retry++,scale*=.35) {
+    try {
+      const seed=FoldSolver.predict(model,beta,increment,scale);
+      const solution=FoldSolver.correct(seed,rows);
+      const points=FoldSolver.coordinates(model,solution.beta);
+      // Publish only finite configurations with rigid edges.
+      const error=FoldSolver.edgeError(model,points);
+      if(!(error<=1e-4)) continue;
+      beta=solution.beta;
+      camera.points=points;
+      camera.draw();
+      const p=camera.projected[node-1];
+      const remaining=Math.hypot(target[0]-p[0],target[1]-p[1]);
+      return remaining>.65 && distance-remaining>.035;
+    } catch(error) {
+      // Retry with a smaller physical increment before keeping the last accepted configuration.
+      if(retry===2) console.debug("LM drag step",error.message);
+    }
+  }
+  showHint("blocked");
+  return false;
+}
+
+function queueCorrection() {
+  if(!frame) frame=requestAnimationFrame(updateDrag);
+}
+function updateDrag() {
+  frame=0;
+  if(!gesture?.node || !camera.target) return;
+  gesture.pending=false;
+  const more=correctToward(gesture.node,camera.target);
+  if(more) queueCorrection();
+}
+function finish() {
+  if(frame) cancelAnimationFrame(frame);
+  frame=0;
+  const pointer=gesture?.pointer;
+  gesture=null;camera.selected=null;camera.hovered=null;camera.target=null;
+  if(pointer!=null && canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer);
+  showHint();delete canvas.dataset.cursor;
+  camera.draw();
+}
+function localPoint(e) {
+  const rect=canvas.getBoundingClientRect();
+  return [e.clientX-rect.left,e.clientY-rect.top];
+}
+function setTarget(x,y) {
+  const target=[x+gesture.offset[0],y+gesture.offset[1]];
+  if(camera.target && target[0]===camera.target[0] && target[1]===camera.target[1]) return;
+  camera.target=target;gesture.pending=true;
+  showHint("drag",gesture.node);
+  queueCorrection();
+}
+canvas.addEventListener("pointerdown",e=>{
+  if(gesture || e.button!==0) return;
+  const [x,y]=localPoint(e), node=camera.pick(x,y,e.pointerType==="touch");
+  canvas.focus({preventScroll:true});
+  canvas.setPointerCapture(e.pointerId);
+  if(fixedNodes.includes(node)) {
+    gesture={pointer:e.pointerId,fixed:true};
+    camera.hovered=node;showHint(model.fixedFace==null?"fixed":"onPanel",node);canvas.dataset.cursor="fixed";
+  } else {
+    const p=node?camera.projected[node-1]:[x,y];
+    gesture={pointer:e.pointerId,node,x,y,yaw:camera.yaw,pitch:camera.pitch,offset:[p[0]-x,p[1]-y],pending:false};
+    camera.selected=node;camera.hovered=null;camera.target=null;
+    canvas.dataset.cursor="drag";
+    if(node) showHint("drag",node);
+  }
+  camera.draw();
+});
+canvas.addEventListener("pointermove",e=>{
+  const [x,y]=localPoint(e);
+  if(!gesture) {
+    const node=camera.pick(x,y,e.pointerType==="touch");
+    if(node===camera.hovered) return;
+    camera.hovered=node;canvas.dataset.cursor=fixedNodes.includes(node)?"fixed":node?"node":"";
+    camera.draw();return;
+  }
+  if(gesture.pointer!==e.pointerId || gesture.fixed) return;
+  if(gesture.node) {setTarget(x,y);return;}
+  camera.yaw=gesture.yaw+(x-gesture.x)*.008;
+  camera.pitch=Math.max(-1.55,Math.min(Math.PI/2,gesture.pitch+(y-gesture.y)*.008));
+  camera.draw();
+});
+canvas.addEventListener("pointerup",e=>{
+  if(gesture?.pointer!==e.pointerId) return;
+  if(gesture.node) {
+    // A quick move and release can arrive between two animation frames.
+    const [x,y]=localPoint(e);
+    setTarget(x,y);
+    if(gesture.pending) correctToward(gesture.node,camera.target);
+  }
+  finish();
+});
+for(const type of ["pointercancel","lostpointercapture"]) {
+  canvas.addEventListener(type,e=>{if(gesture?.pointer===e.pointerId) finish();});
+}
+window.addEventListener("blur",()=>{if (!editor.active) finish();});
+canvas.addEventListener("pointerleave",()=>{
+  if(!gesture && camera.hovered) {camera.hovered=null;delete canvas.dataset.cursor;camera.draw();}
+});
+canvas.addEventListener("wheel",e=>{
+  e.preventDefault();
+  if(gesture) return;
+  camera.zoom=Math.max(.35,Math.min(3,camera.zoom*Math.exp(-Math.sign(e.deltaY)*.1)));
+  camera.draw();
+},{passive:false});
+canvas.addEventListener("keydown",e=>{
+  if(gesture) return;
+  const key=e.key;
+  if(!["[","]","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","+","=","-","Home","Escape"].includes(key)) return;
+  e.preventDefault();
+  if(key==="Escape") {finish();return;}
+  if(key==="Home") {camera.reset();showHint();return;}
+  if(key==="[" || key==="]") {
+    const visible=model.vertices.map((_,i)=>i+1).filter(n=>!fixedNodes.includes(n) && camera.visible[n-1]);
+    if(!visible.length) return;
+    const i=visible.indexOf(camera.selected);
+    camera.selected=visible[(i+(key==="]"?1:-1)+visible.length)%visible.length];
+    camera.hovered=null;showHint("keys",camera.selected);
+  } else if(key==="+" || key==="=" || key==="-") {
+    camera.zoom=Math.max(.35,Math.min(3,camera.zoom*(key==="-"?1/1.12:1.12)));
+  } else {
+    const dx=key==="ArrowLeft"?-1:key==="ArrowRight"?1:0;
+    const dy=key==="ArrowUp"?-1:key==="ArrowDown"?1:0;
+    if(camera.selected) {
+      const [x,y]=camera.projected[camera.selected-1];
+      correctToward(camera.selected,[x+dx*12,y+dy*12]);
+    } else {
+      camera.yaw+=dx*.12;camera.pitch=Math.max(-1.55,Math.min(Math.PI/2,camera.pitch-dy*.12));
+    }
+  }
+  camera.draw();
+});
+menu.addEventListener("change",loadModel);
+editButton.addEventListener("click",openEditor);
+languageButton.addEventListener("click",()=>{
+  setLanguage(language==="zh"?"en":"zh");
+  try {localStorage.setItem("fold-atlas-language",language==="en"?"en":"zh-CN");} catch { /* Restricted file viewer. */ }
+});
+document.getElementById("reset").addEventListener("click",()=>activateModel(model));
+document.getElementById("export").addEventListener("click",()=>{
+  const file={file_spec:1.2,file_creator:"foldatlas",file_title:menu.selectedOptions[0].textContent,
+    frame_classes:["foldedForm"],frame_unit:"unit",vertices_coords:camera.points,
+    edges_vertices:model.edges.map(edge=>edge.map(v=>v-1)),faces_vertices:model.faces.map(face=>face.map(v=>v-1))};
+  // Preserve the extension fields consumed by older FOLD readers.
+  if(model.fixedFace!=null) file["foldatlas:fixedFace"]=file["foldlab:fixedFace"]=model.fixedFace-1;
+  if(model.assignments) file.edges_assignment=model.assignments;
+  file["foldatlas:fixedNodes"]=file["foldlab:fixedNodes"]=fixedNodes.map(id=>id-1);
+  const url=URL.createObjectURL(new Blob([JSON.stringify(file,null,2)],{type:"application/json"}));
+  const link=document.createElement("a");link.href=url;link.download=menu.value+".fold";link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+});
+let savedLanguage="zh";
+try {savedLanguage=localStorage.getItem("fold-atlas-language") || localStorage.getItem("foldlab-language") || "zh";} catch { /* Use Chinese by default. */ }
+setLanguage(savedLanguage);
+if (location.hash==="#draw") menu.value="custom";
+loadModel();

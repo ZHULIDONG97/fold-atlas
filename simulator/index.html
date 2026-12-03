@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f3f5eb">
+  <title>foldatlas · 实时折纸</title>
+  <link rel="stylesheet" href="studio.css">
+  <script defer src="models.js"></script><script defer src="solver.js"></script>
+  <script defer src="view.js"></script><script defer src="pattern.js"></script>
+  <script defer src="editor.js"></script><script defer src="studio.js"></script>
+</head>
+<body>
+<main class="viewport" aria-label="实时折纸">
+  <canvas id="mesh" tabindex="0" aria-label="三维折纸。拖动圆点改变构型，拖动空白旋转，滚轮缩放。键盘可用 Tab 进入视图，方括号选择节点，方向键移动节点，Esc 取消选择。"></canvas>
+  <header class="topbar">
+    <h1><a id="atlas-home" href="../index.html" aria-label="foldatlas · 返回同伦图谱" title="返回同伦图谱"><span class="mark" aria-hidden="true"><i></i><b></b><em></em></span>foldatlas</a></h1>
+    <div class="tools">
+      <select id="model" aria-label="选择折纸构型">
+        <option value="miura" data-en="Miura-ori">三浦折纸</option><option value="grid" data-en="Perturbed square grid">扰动方格</option><option value="resch" data-en="Resch pattern">Resch 折纸</option>
+        <option value="waterbomb" data-en="Six-crease waterbomb">六折线水雷基</option><option value="squaretwist" data-en="Square twist">方形扭折</option>
+        <option value="yoshimura" data-en="Open Yoshimura strip">Yoshimura 开口折板</option><option value="eggbox" data-en="Eggbox">蛋盒折纸</option>
+        <option value="accordion" data-en="Accordion strip">手风琴折带</option><option value="tray" data-en="Four-flap tray">四翼折盘</option>
+        <option value="vertex8" data-en="Eight-crease vertex">八折线单顶点</option><option value="twinvertex" data-en="Coupled six-crease vertices">双六折线顶点</option>
+        <option value="custom" data-en="Draw your own…">自绘折纸…</option>
+      </select>
+      <button id="language" type="button" lang="en" aria-label="Switch to English" title="Switch to English">English</button>
+      <button id="reset" type="button" aria-label="还原构型与视角" title="还原构型与视角">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 9.5A8 8 0 1 1 4.8 16M4 4v6h6"/></svg>
+      </button>
+      <button id="export" type="button" aria-label="导出当前构型为 FOLD" title="导出当前构型为 FOLD">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+      </button>
+    </div>
+  </header>
+  <section id="draft-tools" class="draft-tools" aria-label="绘图工具" hidden>
+    <strong id="draft-stage"></strong>
+    <div class="draft-actions">
+      <button type="button" data-action="square"></button>
+      <button type="button" data-action="close"></button>
+      <button type="button" data-action="undo"></button>
+      <button type="button" data-action="new"></button>
+      <button type="button" data-action="build" class="primary"></button>
+    </div>
+  </section>
+  <form id="endpoint-editor" hidden novalidate autocomplete="off">
+    <span class="endpoint-kind"></span>
+    <label>X <input type="number" step="any" inputmode="decimal" name="x"></label>
+    <label>Y <input type="number" step="any" inputmode="decimal" name="y"></label>
+    <button type="submit" aria-label="确认坐标" title="确认坐标">✓</button>
+  </form>
+  <button type="button" id="edit-pattern" class="edit-pattern">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16-1 5 5-1L20 8l-4-4zM13.5 6.5l4 4"/></svg>
+    <span>自绘折纸</span>
+  </button>
+  <footer><span id="hint" role="status">金色面板固定 · 拖动白点折叠 · 拖动空白旋转 · 滚轮缩放</span></footer>
+  <noscript>请启用 JavaScript 以拖动折纸。<br><span lang="en">Enable JavaScript to fold the model.</span></noscript>
+</main>
+</body></html>
