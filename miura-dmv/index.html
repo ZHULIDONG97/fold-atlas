@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#f6f7f3"><title>Double Miura vertex · foldatlas</title>
+  <meta name="theme-color" content="#f6f7f3"><title>Double Miura vertex · Fold Path · Fold Atlas</title>
   <style>:root{color-scheme:light;--page:#f6f7f3;--card:#fff;--ink:#162b2b;--muted:#516564;--line:#d7dfd9;--accent:#087667;--tint:#e1efe9;--mono:"IBM Plex Mono","Cascadia Mono",Consolas,monospace;--sans:"Instrument Sans","Microsoft YaHei UI","PingFang SC",Arial,sans-serif}
 *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.5 var(--sans);-webkit-font-smoothing:antialiased}button,select,input{font:inherit}button,select{cursor:pointer}button{color:inherit}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #cc8439;outline-offset:3px}button{border:0;background:none}button:hover{filter:brightness(.93)}[hidden]{display:none!important}
 .wrap{width:min(1550px,calc(100% - clamp(36px,6.4vw,104px)));margin:auto}.mast{background:#fff;border-bottom:1px solid var(--line)}.mast-inner{height:60px;display:flex;justify-content:space-between;align-items:center}.identity{display:flex;align-items:center;gap:10px;font:600 23px/1 "Bricolage Grotesque",var(--sans);letter-spacing:-1.1px}.fold-mark{position:relative;display:inline-block;width:29px;height:29px;transform:rotate(-5deg)}.fold-mark>*{position:absolute;inset:0;background:#153d3a;clip-path:polygon(2% 25%,50% 6%,30% 86%)}.fold-mark b{background:#387f6f;clip-path:polygon(50% 6%,100% 22%,30% 86%)}.fold-mark em{background:#9ebaa8;clip-path:polygon(100% 22%,79% 88%,30% 86%)}.help{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:.86rem}.help [aria-hidden]{border:1.4px solid currentColor;width:16px;height:16px;text-align:center;border-radius:50%;font:600 12px/14px var(--mono)}
@@ -77,17 +77,17 @@ dialog{width:min(760px,92vw);max-height:86vh;overflow:auto}
 .vis-list i.sheet{height:10px;opacity:.6}
 .vis-list small{color:#6a7a71}
 </style>
-<style>.xnav{font:inherit;font-size:.86rem;color:var(--accent);border:1px solid var(--line);border-radius:6px;padding:4px 6px;background:#fff;max-width:14em}@media(max-width:640px){.xnav{font-size:.72rem;max-width:8.5em;padding:2px 3px}}</style></head>
+<style>.xnav{font:inherit;font-size:.86rem;color:var(--accent);border:1px solid var(--line);border-radius:6px;padding:4px 6px;background:#fff;max-width:14em}@media(max-width:640px){.xnav{font-size:.72rem;max-width:8.5em;padding:2px 3px}}</style><style id="module-style">a.identity{color:inherit;text-decoration:none}a.identity:focus-visible{outline:3px solid #a37540;outline-offset:4px}.module-name{font-size:.88rem;font-weight:600;color:var(--accent)}</style></head>
 <body>
 <header class="mast"><div class="wrap mast-inner">
-  <div class="identity"><span class="fold-mark" aria-hidden="true"><i></i><b></b><em></em></span>foldatlas</div>
-  <div class="header-actions"><select class="xnav" aria-label="切换页面" data-en-label="Switch page" onchange="location.href=this.value"><option value=".././" data-en="Modified square twist">Modified square twist</option><option value="../dmv3/" data-en="Two vertices + off-line vertex">双顶点 + 离线顶点</option><option value="../miura-dmv/" selected data-en="Double Miura vertex">双 Miura 顶点</option><option value="../miura-3x3/" data-en="3×3 Miura">3×3 Miura</option><option value="../deg4-miura/" data-en="Degree-4 · Miura vertex">度 4 · Miura 顶点</option><option value="../deg4-flat/" data-en="Degree-4 · flat-foldable">度 4 · 可平坦折</option><option value="../deg4-nonflat/" data-en="Degree-4 · non-flat-foldable">度 4 · 不可平坦折</option><option value="../simulator/index.html" data-en="Live origami">实时折纸</option></select>
+  <a class="identity" href="../index.html" aria-label="Fold Atlas 首页" data-en-label="Fold Atlas home"><span class="fold-mark" aria-hidden="true"><i></i><b></b><em></em></span>Fold Atlas</a>
+  <div class="header-actions"><select class="xnav" aria-label="切换算例" data-en-label="Switch example" onchange="location.href=this.value"><option value="../fold-path/index.html" data-en="Modified square twist">Modified square twist</option><option value="../dmv3/index.html" data-en="Two vertices + off-line vertex">双顶点 + 离线顶点</option><option value="../miura-dmv/index.html" selected data-en="Double Miura vertex">双 Miura 顶点</option><option value="../miura-3x3/index.html" data-en="3×3 Miura">3×3 Miura</option><option value="../deg4-miura/index.html" data-en="Degree-4 · Miura vertex">度 4 · Miura 顶点</option><option value="../deg4-flat/index.html" data-en="Degree-4 · flat-foldable">度 4 · 可平坦折</option><option value="../deg4-nonflat/index.html" data-en="Degree-4 · non-flat-foldable">度 4 · 不可平坦折</option></select>
     <select id="language" aria-label="界面语言 / Language"><option value="zh-CN" lang="zh-CN">中文</option><option value="en" lang="en">English</option></select>
     <button id="help" class="help"><span aria-hidden="true">?</span><span data-en="About">说明</span></button>
   </div>
 </div></header>
 <main class="wrap">
-  <div class="intro"><div><h1 data-en="Double Miura vertex">双 Miura 顶点</h1>
+  <div class="intro"><div><span class="module-name">Fold Path</span><h1 data-en="Double Miura vertex">双 Miura 顶点</h1>
     <p data-en="Drag the point to follow a path. Drag empty space to rotate. Scroll or pinch to zoom.">拖动选点沿弧移动，拖动空白处旋转视角，滚轮或双指捏合缩放。</p></div>
     <div class="counts"><div><strong>4</strong><small data-en="1D branches">一维分支</small></div><div><strong>1</strong><small data-en="2D sheets">二维面</small></div></div>
   </div>

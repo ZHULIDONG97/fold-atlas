@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f3f5eb">
-  <title>foldatlas · 实时折纸</title>
+  <title>Rigid Origami Simulator · Fold Atlas</title>
   <link rel="stylesheet" href="studio.css">
   <script defer src="models.js"></script><script defer src="solver.js"></script>
   <script defer src="view.js"></script><script defer src="pattern.js"></script>
@@ -13,7 +13,10 @@
 <main class="viewport" aria-label="实时折纸">
   <canvas id="mesh" tabindex="0" aria-label="三维折纸。拖动圆点改变构型，拖动空白旋转，滚轮缩放。键盘可用 Tab 进入视图，方括号选择节点，方向键移动节点，Esc 取消选择。"></canvas>
   <header class="topbar">
-    <h1><a id="atlas-home" href="../index.html" aria-label="foldatlas · 返回同伦图谱" title="返回同伦图谱"><span class="mark" aria-hidden="true"><i></i><b></b><em></em></span>foldatlas</a></h1>
+    <div class="studio-identity">
+      <h1><a id="atlas-home" href="../index.html" aria-label="Fold Atlas 首页" title="返回 Fold Atlas 首页"><span class="mark" aria-hidden="true"><i></i><b></b><em></em></span>Fold Atlas</a></h1>
+      <span>Rigid Origami Simulator</span>
+    </div>
     <div class="tools">
       <select id="model" aria-label="选择折纸构型">
         <option value="miura" data-en="Miura-ori">三浦折纸</option><option value="grid" data-en="Perturbed square grid">扰动方格</option><option value="resch" data-en="Resch pattern">Resch 折纸</option>

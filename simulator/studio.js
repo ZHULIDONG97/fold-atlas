@@ -42,10 +42,9 @@ function setLanguage(value) {
   language=value==="en"?"en":"zh";
   const words=textByLanguage[language],english=language==="en";
   document.documentElement.lang=english?"en":"zh-CN";
-  document.title="foldatlas · "+words.title;
   const home=document.getElementById("atlas-home");
-  home.title=english?"Back to the homotopy atlas":"返回同伦图谱";
-  home.setAttribute("aria-label","foldatlas · "+home.title);
+  home.title=english?"Back to Fold Atlas home":"返回 Fold Atlas 首页";
+  home.setAttribute("aria-label",home.title);
   document.querySelector("main").setAttribute("aria-label",words.title);
   canvas.setAttribute("aria-label",words.canvas);menu.setAttribute("aria-label",words.models);
   for(const item of options) {
@@ -252,7 +251,7 @@ languageButton.addEventListener("click",()=>{
 });
 document.getElementById("reset").addEventListener("click",()=>activateModel(model));
 document.getElementById("export").addEventListener("click",()=>{
-  const file={file_spec:1.2,file_creator:"foldatlas",file_title:menu.selectedOptions[0].textContent,
+  const file={file_spec:1.2,file_creator:"Fold Atlas",file_title:menu.selectedOptions[0].textContent,
     frame_classes:["foldedForm"],frame_unit:"unit",vertices_coords:camera.points,
     edges_vertices:model.edges.map(edge=>edge.map(v=>v-1)),faces_vertices:model.faces.map(face=>face.map(v=>v-1))};
   // Preserve the extension fields consumed by older FOLD readers.
