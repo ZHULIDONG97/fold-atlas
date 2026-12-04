@@ -11,21 +11,22 @@ const textByLanguage={
   zh:{
     title:"实时折纸",models:"选择折纸构型",reset:"还原构型与视角",exportFile:"导出当前构型为 FOLD",
     canvas:canvas.getAttribute("aria-label"),fixedPoint:"固定点",panel:"金色面板固定",pin:"仅固定金色节点 P{n}",
-    gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖动白点折叠 · 滑动空白旋转",
+    gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖动白点折叠 · 滑动空白旋转 · 双指缩放",
     drag:"正在拖动 P{n}",fixed:"固定节点 P{n}",onPanel:"P{n} 属于固定面板",
     keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制"
   },
   en:{
     title:"Live origami",models:"Choose an origami model",reset:"Reset model and view",exportFile:"Export current model as FOLD",
-    canvas:"3D origami. Drag a white vertex to fold. Drag the background to rotate or scroll to zoom. With the view focused, use the bracket keys to select a vertex, the arrow keys to move it, and Escape to deselect.",
+    canvas:"3D origami. Drag a white vertex to fold. Drag the background to rotate. Pinch or scroll to zoom. With the view focused, use the bracket keys to select a vertex, the arrow keys to move it, and Escape to deselect.",
     fixedPoint:"Fixed",panel:"Gold panel fixed",pin:"Gold vertex P{n} fixed",
-    gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag a vertex to fold · Swipe background to rotate",
+    gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag a vertex to fold · Swipe background to rotate · Pinch to zoom",
     drag:"Dragging P{n}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
     keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction"
   }
 };
 let language="zh", hintKind="idle", hintNode=0;
 let model, fixedNodes, rows, beta, gesture=null, frame=0;
+const touchPoints=new Map();
 
 function showHint(kind="idle",node=0) {
   hintKind=kind;hintNode=node;
@@ -142,14 +143,33 @@ function updateDrag() {
   const more=correctToward(gesture.node,camera.target);
   if(more) queueCorrection();
 }
-function finish() {
+function clearDrag() {
   if(frame) cancelAnimationFrame(frame);
   frame=0;
-  const pointer=gesture?.pointer;
   gesture=null;camera.selected=null;camera.hovered=null;camera.target=null;
-  if(pointer!=null && canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer);
   showHint();delete canvas.dataset.cursor;
+}
+function finish() {
+  const pointers=touchPoints.size?[...touchPoints.keys()]:[gesture?.pointer];
+  touchPoints.clear();clearDrag();
+  for(const id of pointers) {
+    if(id!=null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+  }
   camera.draw();
+}
+function touchSpan() {
+  const [a,b]=touchPoints.values();
+  return b?Math.max(1,Math.hypot(b[0]-a[0],b[1]-a[1])):0;
+}
+function setZoom(value) {
+  camera.zoom=Math.max(.35,Math.min(3,value));camera.draw();
+}
+function endPinchTouch(id) {
+  if(!gesture?.pinch || !touchPoints.delete(id)) return false;
+  // Keep a remaining finger in view-only mode until it lifts or a new pair forms.
+  if(touchPoints.size) {gesture.span=touchSpan();gesture.zoom=camera.zoom;}
+  else finish();
+  return true;
 }
 function localPoint(e) {
   const rect=canvas.getBoundingClientRect();
@@ -163,10 +183,23 @@ function setTarget(x,y) {
   queueCorrection();
 }
 canvas.addEventListener("pointerdown",e=>{
-  if(gesture || e.button!==0) return;
-  const [x,y]=localPoint(e), node=camera.pick(x,y,e.pointerType==="touch");
-  canvas.focus({preventScroll:true});
+  const touch=e.pointerType==="touch";
+  if(e.button!==0 || (gesture && !(touch && touchPoints.size))) return;
+  const [x,y]=localPoint(e);
   canvas.setPointerCapture(e.pointerId);
+  if(touch) {
+    touchPoints.set(e.pointerId,[x,y]);
+    if(touchPoints.size>=2) {
+      if(touchPoints.size===2) {
+        clearDrag();
+        gesture={pinch:true,span:touchSpan(),zoom:camera.zoom};
+        camera.draw();
+      }
+      return;
+    }
+  }
+  const node=camera.pick(x,y,touch);
+  canvas.focus({preventScroll:true});
   if(fixedNodes.includes(node)) {
     gesture={pointer:e.pointerId,fixed:true};
     camera.hovered=node;showHint(model.fixedFace==null?"fixed":"onPanel",node);canvas.dataset.cursor="fixed";
@@ -181,6 +214,11 @@ canvas.addEventListener("pointerdown",e=>{
 });
 canvas.addEventListener("pointermove",e=>{
   const [x,y]=localPoint(e);
+  if(touchPoints.has(e.pointerId)) touchPoints.set(e.pointerId,[x,y]);
+  if(gesture?.pinch) {
+    if(gesture.span && touchPoints.has(e.pointerId)) setZoom(gesture.zoom*touchSpan()/gesture.span);
+    return;
+  }
   if(!gesture) {
     const node=camera.pick(x,y,e.pointerType==="touch");
     if(node===camera.hovered) return;
@@ -194,7 +232,7 @@ canvas.addEventListener("pointermove",e=>{
   camera.draw();
 });
 canvas.addEventListener("pointerup",e=>{
-  if(gesture?.pointer!==e.pointerId) return;
+  if(endPinchTouch(e.pointerId) || gesture?.pointer!==e.pointerId) return;
   if(gesture.node) {
     // A quick move and release can arrive between two animation frames.
     const [x,y]=localPoint(e);
@@ -204,7 +242,9 @@ canvas.addEventListener("pointerup",e=>{
   finish();
 });
 for(const type of ["pointercancel","lostpointercapture"]) {
-  canvas.addEventListener(type,e=>{if(gesture?.pointer===e.pointerId) finish();});
+  canvas.addEventListener(type,e=>{
+    if(!endPinchTouch(e.pointerId) && gesture?.pointer===e.pointerId) finish();
+  });
 }
 window.addEventListener("blur",()=>{if (!editor.active) finish();});
 canvas.addEventListener("pointerleave",()=>{
@@ -213,8 +253,7 @@ canvas.addEventListener("pointerleave",()=>{
 canvas.addEventListener("wheel",e=>{
   e.preventDefault();
   if(gesture) return;
-  camera.zoom=Math.max(.35,Math.min(3,camera.zoom*Math.exp(-Math.sign(e.deltaY)*.1)));
-  camera.draw();
+  setZoom(camera.zoom*Math.exp(-Math.sign(e.deltaY)*.1));
 },{passive:false});
 canvas.addEventListener("keydown",e=>{
   if(gesture) return;
@@ -230,7 +269,7 @@ canvas.addEventListener("keydown",e=>{
     camera.selected=visible[(i+(key==="]"?1:-1)+visible.length)%visible.length];
     camera.hovered=null;showHint("keys",camera.selected);
   } else if(key==="+" || key==="=" || key==="-") {
-    camera.zoom=Math.max(.35,Math.min(3,camera.zoom*(key==="-"?1/1.12:1.12)));
+    setZoom(camera.zoom*(key==="-"?1/1.12:1.12));return;
   } else {
     const dx=key==="ArrowLeft"?-1:key==="ArrowRight"?1:0;
     const dy=key==="ArrowUp"?-1:key==="ArrowDown"?1:0;
