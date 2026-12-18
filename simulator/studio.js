@@ -14,7 +14,7 @@ const textByLanguage={
     gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖动白点折叠 · 滑动空白旋转 · 双指缩放",
     drag:"正在拖动 P{n}",fixed:"固定节点 P{n}",onPanel:"P{n} 属于固定面板",
     keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制",
-    contact:"面板接触 · 可反向拖动分离"
+    contact:"面板接触 · 可反向拖动分离",slide:"面板接触 · 沿接触面滑动"
   },
   en:{
     title:"Live origami",models:"Choose an origami model",reset:"Reset model and view",exportFile:"Export current model as FOLD",
@@ -23,7 +23,7 @@ const textByLanguage={
     gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag a vertex to fold · Swipe background to rotate · Pinch to zoom",
     drag:"Dragging P{n}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
     keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction",
-    contact:"Panels in contact · Drag back to separate"
+    contact:"Panels in contact · Drag back to separate",slide:"Sliding along a contact surface"
   }
 };
 let language="zh", hintKind="idle", hintNode=0;
@@ -148,12 +148,14 @@ function* dragSteps(node,target) {
       const accept=b=>edgeError(b)<=5e-5, valid=b=>edgeError(b)<=1e-4;
       const solution=yield* FoldSolver.correctDrag(input,beta,delta,scale,accept,valid,
         project ? axes : null, retry>0);
-      // Apply the same shape and cursor checks to shortened steps.
-      const usable=(candidate,step)=>{
-        if(!valid(candidate)) return false;
+      const cursorError=(fraction=1)=>{
         const p0=camera.points[node-1], p1=points[node-1];
         const shift=axis=>camera.scale*((p1[0]-p0[0])*axis[0]+(p1[1]-p0[1])*axis[1]+(p1[2]-p0[2])*axis[2]);
-        if(Math.hypot(dx-shift(axes[0]),dy-shift(axes[1]))>distance+.025) return false;
+        return Math.hypot(dx-fraction*shift(axes[0]),dy-fraction*shift(axes[1]));
+      };
+      // Apply the same shape and cursor checks to shortened and sliding steps.
+      const usable=(candidate,step)=>{
+        if(!valid(candidate) || cursorError()>distance+.025) return false;
         if(!project) return true;
         let total=0;
         for(let i=0;i<points.length;i++) {
@@ -164,29 +166,69 @@ function* dragSteps(node,target) {
         return total*input.motionWeight<=(1.85*step*length)**2;
       };
       if(solution.rejected || !usable(solution.beta,scale)) continue;
-      let candidate=solution.beta, step=scale;
+      let candidate=solution.beta, step=scale, sliding=false;
       let limit=yield* contact.limit(camera.points,points);
-      // Shorten along the solved affine displacement. Interpolation alone
-      // need not preserve lengths, and correction can change the swept path.
-      // Allow one turn subdivision and one contact retreat, never an
-      // alternative point prediction through a contact.
-      while(limit.fraction<1) {
-        if(touching || (!limit.contact && step<scale)) break;
-        touching=limit.contact;
-        if(touching && limit.fraction<.01) break;
+      // Interpolation can distort lengths. Correct and sweep each shortened
+      // step, including when a turn limit exposes a contact on the way.
+      function* shorten() {
         const fraction=.9*limit.fraction, seed=beta.slice();
         for(let i=0;i<seed.length;i++) seed[i]+=fraction*(candidate[i]-beta[i]);
         step*=fraction;
         const clipped=yield* FoldSolver.correctDragSeed(input,seed,accept,valid,project);
         candidate=clipped.beta;
-        if(!usable(candidate,step)) break;
+        if(!usable(candidate,step)) return false;
         limit=yield* contact.limit(camera.points,points);
+        return true;
       }
-      if(touching) showHint("contact");
-      if(limit.fraction!==1) {
-        if(touching) return false;
-        continue;
+      if(limit.fraction<1 && !limit.contact && !(yield* shorten())) continue;
+      touching=limit.contact;
+      // Approach distant obstacles with a clipped step first. Project only
+      // close to the surface or when even that approach would be rejected.
+      const minAdvance=.01;
+      // Repeating pressure on a jammed pose should not run the same
+      // contact iterations again. Reconsider on release or lateral motion.
+      const jam=drag.jam;
+      const repeated=jam?.pose===beta && dx*jam.u+dy*jam.v>=jam.distance &&
+        Math.abs(dx*jam.v-dy*jam.u)<.65;
+      if(project && !repeated && limit.plane && limit.fraction<.25 &&
+          (limit.fraction<minAdvance || limit.plane.room<=contact.epsilon)) {
+        const stopError=cursorError(.9*limit.fraction);
+        try {
+          const predict=FoldSolver.slidePredictor(input,beta,delta,step,axes,retry>0);
+          let hit=limit, corrected=null, approx;
+          for(let pass=0;predict && pass<4 && hit.plane;pass++) {
+            // Backtrack the last two trials to reduce nonlinear drift.
+            const fraction=pass<2 ? 1 : .5**(pass-1);
+            const seed=predict(hit.plane,corrected,fraction);
+            if(!seed) break;
+            yield 0;
+            // In dense stacks, find another blocker on the cheap linear
+            // prediction before spending Newton iterations on that step.
+            // A clear prediction never replaces the corrected sweep.
+            if(contact.longScan) {
+              approx=FoldSolver.coordinates(model,seed,approx);
+              const check=yield* contact.limit(camera.points,approx,true);
+              if(check.plane) {hit=check;corrected=null;continue;}
+            }
+            const next=yield* FoldSolver.correctDragSeed(input,seed,accept,valid,true);
+            if(!usable(next.beta,step*fraction) || cursorError()>=stopError-.01) break;
+            hit=yield* contact.limit(camera.points,points,contact.longScan);
+            if(hit.fraction===1) {
+              candidate=next.beta;limit=hit;sliding=true;
+              break;
+            }
+            corrected=next.beta;
+          }
+        } catch {
+          // A failed slide can still use the original checked approach below.
+        }
+        if(!sliding) drag.jam={pose:beta,u:dx/distance,v:dy/distance,distance};
       }
+      // Once contact is established never retry through it with a point step.
+      if(touching && !sliding) {
+        showHint("contact");
+        if(limit.fraction<minAdvance || !(yield* shorten()) || limit.fraction!==1) return false;
+      } else if(limit.fraction!==1) continue;
       // On a long drag, aim for about eight Gauss-Newton iterations by
       // adjusting the next prediction only. Recover the full step gradually.
       if(!input.system.exact) {
@@ -194,8 +236,10 @@ function* dragSteps(node,target) {
         drag.stepFactor=Math.max(.25,Math.min(1,stepFactor*adjustment));
       }
       beta=candidate;
+      drag.jam=null;
       camera.points=points;
-      if(!touching && hintKind==="contact") showHint(gesture?"drag":"keys",node);
+      if(sliding) showHint("slide");
+      else if(!touching && (hintKind==="contact" || hintKind==="slide")) showHint(gesture?"drag":"keys",node);
       camera.draw();
       const p=camera.projected[node-1];
       const remaining=Math.hypot(target[0]-p[0],target[1]-p[1]);

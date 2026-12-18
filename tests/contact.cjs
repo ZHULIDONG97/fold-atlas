@@ -71,6 +71,31 @@ test("edge/edge crossing is detected even when all corners miss the opposite she
   assert.ok(hit.contact && hit.fraction>.499 && hit.fraction<.5);
 });
 
+test("contact planes reconstruct relative motion in world space for both feature types",()=>{
+  const strip=[[-3,-.1,0],[3,-.1,0],[3,.1,0],[-3,.1,0]];
+  const tilt=([x,y,z])=>[x,.8*y-.6*z,.6*y+.8*z];
+  for (const [a,b,edge] of [[plate,chip,false],[strip,strip.map(([x,y])=>[y,x,0]),true]]) {
+    const m=sheets(a.map(tilt),shift(b,0,0,1).map(tilt));
+    m.fixedFace=1;
+    const g=new FoldContact(m,m.vertices);
+    const to=shift(a,0,0,.4).concat(shift(b,0,0,-.6)).map(tilt);
+    const {plane:{vertices,normal,weights,room}}=finish(g.limit(m.vertices,to));
+    assert.equal(!!g.lastHit[0],edge);
+    assert.ok(Math.abs(Math.hypot(...normal)-1)<1e-10);
+    assert.ok(Math.abs(weights.reduce((s,x)=>s+x,0))<1e-12);
+    const gap=points=>vertices.reduce((s,i,j)=>s+weights[j]*
+      normal.reduce((v,n,k)=>v+n*points[i][k],0),0);
+    assert.ok(Math.abs(gap(m.vertices)-1)<1e-10);
+    assert.ok(Math.abs(gap(to)+1)<1e-10);
+    assert.ok(Math.abs(room+g.epsilon-1)<1e-10);
+    const near=a.concat(shift(b,0,0,g.epsilon*1.000001)).map(tilt);
+    const close=finish(g.limit(near,to));
+    assert.equal(close.fraction,0);
+    assert.ok(close.plane && close.plane.room<1e-8);
+    assert.equal(finish(g.limit(near,m.vertices)).fraction,1);
+  }
+});
+
 test("an earlier contact outside the old search region takes priority over a cached hit",()=>{
   // Two far-apart pairs. Both small plates move towards the same plane.
   // The last limiting pair will hit at 0.8, the uncached one at 0.25.
@@ -82,6 +107,8 @@ test("an earlier contact outside the old search region takes priority over a cac
   const first=finish(g.limit(from,trial));
   assert.ok(first.contact && first.fraction>.79 && first.fraction<.8);
   const both=trial.slice(0,12).concat(shift(chip,7,0,-3));
+  // An early rejection of a slide must not spoil the next exact search.
+  assert.ok(finish(g.limit(from,both,true)).fraction<1);
   const earlier=finish(g.limit(from,both));
   assert.ok(earlier.contact && earlier.fraction>.249 && earlier.fraction<.25);
 });
@@ -228,6 +255,117 @@ test("built-in and drawn trays stop at contact, keep independent wings still, an
   }
 });
 
+// Two hinges fold the tip back over the support. Extra panels to the
+// left of the support exercise the large drawing path and a separate part.
+function foldedStrip(left=0,{gap=.00023,scale=1,tri=false,angle=130}={}) {
+  const creases=[0,1].map(x=>[[x,-1],[x,1]]);
+  for (let x=-2; x>-2-left; x--) creases.push([[x,-1],[x,1]]);
+  if (tri) creases.push([[0,-1],[1,1]],[[1,1],[2,-1]]);
+  const size=([x,y])=>[scale*x,scale*y];
+  const outline=[[-2-left,-1],[2,-1],[2,1],[-2-left,1]].map(size);
+  const m=C.build({outline,creases:creases.map(edge=>edge.map(size))});
+  const a=rad(angle), b=Math.PI+Math.asin(Math.sin(a)-gap);
+  m.initialView=[0,0];
+  m.masterVertex.forEach((v,i)=>{
+    const x=m.vertices[v][0]/scale;
+    if (x<=0) return;
+    m.initialBeta[3*i]=scale*(Math.cos(a)+(x===2 ? Math.cos(b) : 0)-x);
+    m.initialBeta[3*i+2]=scale*(x===2 ? gap : Math.sin(a));
+  });
+  return {m,tip:m.vertices.findIndex(([x])=>x===2*scale)};
+}
+
+test("normal pressure stops, oblique drags slide and reversal releases a drawn strip",()=>{
+  const app=studio(), {camera}=app;
+  for (const left of [0,22]) {
+    const {m,tip}=foldedStrip(left);
+    assert.equal(S.constraints(m,null).exact,!left);
+    app.activateModel(m);
+    const start=camera.points;
+    const move=(dx,dy)=>{
+      const [x,y]=camera.projected[tip], from=camera.points;
+      app.correctToward(tip+1,[x+dx,y+dy]);
+      assert.ok(S.edgeError(m,camera.points)<=1e-4);
+      m.vertices.forEach(([u],i)=>{
+        if (u<=0) assert.deepEqual(camera.points[i],start[i]);
+        if (u===2) assert.ok(camera.points[i][2]>=app.guard().epsilon);
+      });
+      assert.equal(finish(app.guard().limit(from,camera.points)).fraction,1);
+    };
+    move(0,12);
+    assert.equal(app.hint(),"contact");
+    assert.equal(camera.points,start);
+    for (let i=0; i<6; i++) {
+      move(8,12);
+      assert.equal(app.hint(),"slide");
+      assert.ok(camera.points[tip][2]<.001);
+    }
+    const end=camera.points[tip][0];
+    assert.ok(end-start[tip][0]>.25);
+    move(-8,12);
+    assert.ok(camera.points[tip][0]<end-.02);
+    move(0,-12);
+    assert.ok(camera.points[tip][2]>.03);
+    assert.notEqual(app.hint(),"contact");
+    assert.notEqual(app.hint(),"slide");
+  }
+});
+
+test("a turn-limited prediction can still slide when the shorter step hits the support",()=>{
+  const app=studio(), {camera}=app, {m,tip}=foldedStrip(22,{scale:.25});
+  app.activateModel(m);
+  const guard=app.guard(), check=guard.limit, trials=[];
+  guard.limit=function*(...args) {
+    const result=yield* check.apply(this,args);
+    trials.push(result);
+    return result;
+  };
+  const [x,y]=camera.projected[tip], start=camera.points[tip];
+  app.correctToward(tip+1,[x+8,y+12]);
+  assert.ok(trials[0].fraction<1 && !trials[0].contact);
+  assert.ok(trials[1].contact && trials.at(-1).fraction===1);
+  assert.equal(app.hint(),"slide");
+  assert.ok(camera.points[tip][0]>start[0]+.02 && camera.points[tip][2]>=guard.epsilon);
+});
+
+test("a second contact on a triangulated strip can take over during a slide",()=>{
+  const app=studio(), {camera}=app, {m,tip}=foldedStrip(0,{scale:4,tri:true,angle:123});
+  app.activateModel(m);
+  for (let i=0; i<5; i++) {
+    const [x,y]=camera.projected[tip], from=camera.points;
+    app.correctToward(tip+1,[x-8,y+12]);
+    assert.equal(app.hint(),"slide");
+    assert.ok(camera.points[tip][0]<from[tip][0]-.01);
+    assert.ok(S.edgeError(m,camera.points)<=1e-4);
+    const guard=new FoldContact(m,from);
+    assert.equal(finish(guard.limit(from,camera.points)).fraction,1);
+  }
+});
+
+test("the contact predictor isolates a frozen part and enforces two independent normals",()=>{
+  const {m,tip}=foldedStrip(22), beta=m.initialBeta, rows=S.constraints(m,null);
+  const input=S.dragInput(m,rows,tip+1), start=S.coordinates(m,beta);
+  const axes=[[1,0,0],[0,0,-1]], delta=[-.05,0,-.05];
+  const predict=S.slidePredictor(input,beta,delta,1,axes,false);
+  const plane=(normal,other=0)=>({vertices:[tip,other],weights:[1,-1],normal,room:0});
+  assert.ok(rows.parts[0] && rows.parts[0]!==input.system);
+  const z=plane([0,0,1]), x=plane([1,0,0]);
+  const first=predict(z), p=S.coordinates(m,first);
+  assert.ok(p[tip][0]<start[tip][0]-.02);
+  assert.ok(Math.abs(p[tip][2]-start[tip][2])<1e-10);
+  assert.deepEqual(p[0],start[0]);
+  const second=predict(x,first), q=S.coordinates(m,second);
+  for (const k of [0,2]) assert.ok(Math.abs(q[tip][k]-start[tip][k])<1e-10);
+  assert.deepEqual(q[0],start[0]);
+  assert.equal(predict(x,second),null);
+  // With both features in the moving part, constrain relative motion only.
+  const elbow=tip-1;
+  const slide=S.slidePredictor(input,beta,delta,1,axes,false);
+  const r=S.coordinates(m,slide(plane([0,0,1],elbow)));
+  const dz=i=>r[i][2]-start[i][2];
+  assert.ok(dz(tip)<-.01 && Math.abs(dz(tip)-dz(elbow))<1e-10);
+});
+
 test("a shortened step that crosses again during correction cannot reach the display",()=>{
   const app=studio(), m=foldedTray(S.toMasters(models.tray));
   app.activateModel(m);
@@ -247,6 +385,80 @@ test("a shortened step that crosses again during correction cannot reach the dis
   assert.equal(checks,2);
   assert.equal(app.camera.points,before);
   assert.equal(app.hint(),"contact");
+});
+
+test("a failed slide solve still permits a safe shortened approach",()=>{
+  const app=studio(), {camera}=app, {m,tip}=foldedStrip(0,{gap:.00035});
+  app.activateModel(m);
+  const start=camera.points, [x,y]=camera.projected[tip];
+  let attempted=false;
+  app.solver.slidePredictor=()=>{attempted=true;throw Error("singular");};
+  app.correctToward(tip+1,[x+1,y+1]);
+  assert.ok(attempted && camera.points[tip][2]<start[tip][2]);
+  assert.equal(app.hint(),"contact");
+  assert.equal(finish(app.guard().limit(start,camera.points)).fraction,1);
+});
+
+test("a length-correct slide crossing the support is rejected after the new sweep",()=>{
+  const app=studio(), {camera}=app, {m,tip}=foldedStrip();
+  app.activateModel(m);
+  const start=camera.points, [x,y]=camera.projected[tip];
+  const crossed=foldedStrip(0,{gap:-.04}).m.initialBeta;
+  assert.ok(S.edgeError(m,S.coordinates(m,crossed))<1e-10);
+  const guard=app.guard(), check=guard.limit;
+  let checks=0;
+  guard.limit=function*(...args) { checks++; return yield* check.apply(this,args); };
+  app.solver.correctDragSeed=function*(){return {beta:crossed};};
+  app.correctToward(tip+1,[x+8,y+12]);
+  assert.ok(checks>=2 && checks<=5);
+  assert.equal(camera.points,start);
+  assert.equal(app.hint(),"contact");
+});
+
+test("repeated pressure reuses a stop only until the pointer changes direction",()=>{
+  const app=studio(), {canvas,camera}=app, {m,tip}=foldedStrip();
+  m.initialView=[0,.2];
+  app.activateModel(m);
+  const start=camera.points, [x,y]=camera.projected[tip];
+  const create=app.solver.slidePredictor;
+  let attempts=0;
+  app.solver.slidePredictor=(...args)=>{attempts++;return create(...args);};
+  const move=(dx,dy)=>{
+    canvas.pointer("pointermove",x+dx,y+dy);
+    for (let i=0; i<150 && app.frames.size; i++) app.tick();
+    assert.equal(app.frames.size,0);
+  };
+  canvas.pointer("pointerdown",x,y);
+  move(0,12);
+  move(0,18);
+  assert.equal(attempts,1);
+  assert.equal(camera.points,start);
+  move(10,18);
+  assert.ok(attempts>1 && camera.points[tip][0]>start[tip][0]+.03);
+  move(10,-8);
+  assert.ok(camera.points[tip][2]>.03);
+  canvas.pointer("pointercancel",x+10,y-8);
+});
+
+test("cancelling a contact projection discards its active set and unpublished positions",()=>{
+  const app=studio(), {canvas,camera}=app, {m,tip}=foldedStrip();
+  m.initialView=[0,.2];
+  app.activateModel(m);
+  const start=camera.points, [x,y]=camera.projected[tip];
+  assert.equal(camera.pick(x,y),tip+1);
+  const create=app.solver.slidePredictor;
+  let projecting=false;
+  app.solver.slidePredictor=(...args)=>{projecting=true;return create(...args);};
+  canvas.pointer("pointerdown",x,y);
+  canvas.pointer("pointermove",x+8,y+12);
+  for (let i=0; i<100 && !projecting; i++) app.tick();
+  assert.ok(projecting && app.frames.size);
+  canvas.pointer("pointercancel",x+8,y+12);
+  app.tick();
+  assert.equal(app.frames.size,0);
+  assert.equal(camera.points,start);
+  app.correctToward(tip+1,[x,y-12]);
+  assert.ok(camera.points[tip][2]>.03);
 });
 
 test("cancel a drag while CCD is pending, then safely resume from the last displayed pose",()=>{

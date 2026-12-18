@@ -108,7 +108,7 @@ const FoldContact = (() => {
   // (near parallel edges, for example) can only make the test subdivide:
   // separation must hold for *all* projected vertices at both endpoints.
   const clamp = t=>Math.max(0,Math.min(1,t));
-  function axis(p,ee,a,b,c,d,n) {
+  function axis(p,ee,a,b,c,d,n,weights=null) {
     // Point to triangle: p[a]-p[b] minus s*(c-b)+t*(d-b), s+t<=1.
     // Edge to edge: p[a]-p[c] minus s*(a-b)+t*(d-c), s,t in [0,1].
     const i=ee?c:b, j=ee?a:c;
@@ -138,6 +138,12 @@ const FoldContact = (() => {
       }
     }
     n[0]=x-s*ux-t*vx; n[1]=y-s*uy-t*vy; n[2]=z-s*uz-t*vz;
+    if (weights) {
+      weights[0]=ee ? 1-s : 1;
+      weights[1]=ee ? s : s+t-1;
+      weights[2]=ee ? t-1 : -s;
+      weights[3]=-t;
+    }
     return Math.sqrt(squared(n[0],n[1],n[2]));
   }
   function project(p,i,j,n) {
@@ -331,6 +337,9 @@ const FoldContact = (() => {
     return maxTurn/Math.sqrt(worst);
   }
 
+  // Resolve the impact to about one millionth of a step so nearby
+  // contacts can exchange priority without returning a spurious zero.
+  const impactDepth=20, scanBudget=2048;
   return class FoldContact {
     constructor(model,points) {
       const n=3*points.length, p=this.center=floats(n);
@@ -484,27 +493,54 @@ const FoldContact = (() => {
       return changed;
     }
 
-    *scan(begin,fraction) {
+    // Five entries describe one swept feature pair. In a folded stack a
+    // single scan can span several work slices even before subdivision.
+    get longScan() { return this.used>5*scanBudget; }
+
+    *scan(begin,fraction,anyHit) {
       const {start,velocity,normal}=this;
-      let budget=2048;
+      let budget=scanBudget;
       const pairs=this.pairs;
       for (let i=begin; i<this.used; i+=5) {
         const ee=pairs[i], a=pairs[i+1], b=pairs[i+2], c=pairs[i+3], d=pairs[i+4];
-        if (--budget<=0) { budget=2048; yield 0; }
+        if (--budget<=0) { budget=scanBudget; yield 0; }
         if (!ee && sameSide(start,velocity,a,b,c,d,normal,this.epsilon)) continue;
         this.remaining=512;
-        const hit=firstHit(this,ee,a,b,c,d,0,fraction,14);
+        const hit=firstHit(this,ee,a,b,c,d,0,fraction,impactDepth);
         if (hit<fraction) {
           fraction=hit;
           this.lastHit=[ee,a,b,c,d];
-          if (fraction===0) break;
+          if (anyHit || fraction===0) break;
         }
         budget-=2*(512-this.remaining);
       }
       return fraction;
     }
 
-    *limit(from,to) {
+    // Linearize the first blocking feature pair at the safe side of the
+    // swept interval. The barycentric weights describe BOTH contact points.
+    // Only the predictor uses this plane. CCD still checks the corrected path.
+    impact(fraction) {
+      const result={fraction,contact:true};
+      const {lastHit,start,velocity,mid,frame}=this, [ee,a,b,c,d]=lastHit;
+      const ids=[a,b,c,d], weights=floats(4), n=floats(3);
+      for (const i of ids) at(mid,start,velocity,i,fraction);
+      const length=axis(mid,ee,a,b,c,d,n,weights);
+      if (!(length>this.roundoff)) return result;
+      for (let k=0; k<3; k++) n[k]/=length;
+      let speed=0;
+      for (let j=0; j<4; j++) speed+=weights[j]*project(velocity,ids[j],a,n);
+      if (!(speed<0)) return result;
+      // Convert the detector's fixed-panel frame back to world coordinates.
+      const normal=frame ? n.map((_,i)=>frame[i]*n[0]+frame[i+3]*n[1]+frame[i+6]*n[2]) : n;
+      const room=Math.max(0,length-fraction*speed-this.epsilon);
+      result.plane={vertices:ids.map(i=>i/3),weights,normal,room};
+      return result;
+    }
+
+    // For a slide trial, any obstruction rejects the entire step. In this
+    // mode only a result of 1 certifies motion, never a partial fraction.
+    *limit(from,to,anyHit=false) {
       const {start,velocity,mesh}=this;
       flatten(from,start); flatten(to,velocity);
       if (this.frame) {
@@ -526,18 +562,19 @@ const FoldContact = (() => {
       // a stored side or a stale hit time after a retry or direction change.
       if (this.lastHit) {
         this.remaining=512;
-        fraction=firstHit(this,...this.lastHit,0,1,14);
-        if (fraction===0) return {fraction,contact:true};
+        fraction=firstHit(this,...this.lastHit,0,1,impactDepth);
+        if (fraction===0 || (anyHit && fraction<1)) return this.impact(fraction);
       }
       // Cached pairs can already limit this trial. Then only the prefix
       // before that hit needs new swept bounds. Always search that prefix
       // for earlier contacts, including those across independent partitions.
-      if (this.ready && this.used) fraction=yield* this.scan(0,fraction);
+      if (this.ready && this.used) fraction=yield* this.scan(0,fraction,anyHit);
+      if (anyHit && fraction<1) return this.impact(fraction);
       if (fraction>0 && this.refresh(fraction)) {
         const begin=yield* this.rebuild();
-        fraction=yield* this.scan(begin,fraction);
+        fraction=yield* this.scan(begin,fraction,anyHit);
       }
-      return {fraction,contact:fraction<1};
+      return fraction<1 ? this.impact(fraction) : {fraction,contact:false};
     }
   };
 })();

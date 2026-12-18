@@ -209,17 +209,18 @@ const FoldSolver = (() => {
       motionWeight = Math.min(1, Math.max(0.2, 4*gain));
       for (let i = 0; i < direction.length; i++) direction[i] /= gain;
     }
-    return {system, direction, picked, motionWeight};
+    return {system, direction, picked, motionWeight, parts: rows.parts, basis: model.masterRows};
   }
 
   // C reads the picked point in the view plane, G = BᵀB measures motion of
   // all vertices and J differentiates the squared lengths in the active part.
   // Solve for just the two columns Y = τ (JᵀJ + τG)⁻¹ Cᵀ, then use
   // Y (CY + ηI)⁻¹ δ as the damped tangent prediction. Depth stays free.
-  function tangentSeed(input, beta, delta, scale, axes, eta) {
+  function tangentPrediction(input, beta, delta, scale, axes, retry, sliding = false) {
     const {system, picked} = input, {factor, n} = system;
+    const eta = retry ? 0.35 : 0.125*input.motionWeight;
     let l, tau;
-    const reuse = input.pose === beta && input.version === factor.version;
+    const reuse = !sliding && input.pose === beta && input.version === factor.version;
     input.pose = null; // A rejected prediction must retry with the current Jacobian.
     if (reuse) {
       // The last accepted Gauss-Newton step linearized very near this pose.
@@ -231,7 +232,10 @@ const FoldSolver = (() => {
       // those from the predictor even when the correction needs them.
       const {hessian} = sparse.evaluate(system, beta, beta, 0, true, false);
       tau = 1e-6*system.vertexScale;
-      l = sparse.cholesky(hessian, tau, n, system);
+      // A new blocking feature may appear after Newton overwrites its own
+      // factor. Keep one separate tangent factor only during contact drags.
+      const buffer = sliding ? (input.slideFactor ??= vector(9*factor.size)) : null;
+      l = sparse.cholesky(hessian, tau, n, system, buffer);
       if (!l) return null;
     }
     const rhs = vector(n), {index, coef} = picked;
@@ -255,14 +259,113 @@ const FoldSolver = (() => {
     const alpha = scale*(du*c-dv*b)/det, gamma = scale*(dv*a-du*b)/det;
     const seed = vector(n);
     for (let i = 0; i < n; i++) seed[i] = beta[i]+alpha*x[i]+gamma*y[i];
-    return seed;
+    if (!sliding) return {seed};
+    // With M = τ (JᵀJ + τG)⁻¹ the inverse point objective is
+    // P = M - Y (CY + ηI)⁻¹ Yᵀ. Only solve for a newly blocking row.
+    function responseToContact(row) {
+      for (let i = 0; i < n; i++) rhs[i] = -tau*row[i];
+      const z = sparse.solve(l, rhs, system);
+      const r = dot(row,x), s = dot(row,y);
+      const px = (c*r-b*s)/det, py = (a*s-b*r)/det;
+      for (let i = 0; i < n; i++) z[i] -= px*x[i]+py*y[i];
+      return z;
+    }
+    return {seed, responseToContact};
+  }
+
+  // Solve A d >= b in the same tangent metric as the point prediction.
+  // The dual has at most four unknowns. Enumerate its active subsets to
+  // drop separating contacts and skip singular sets of duplicate normals.
+  function projectContacts(seed, beta, contacts) {
+    const m = contacts.length, gram = vector(m*m), deficit = vector(m);
+    const d = difference(seed, beta);
+    for (let i = 0; i < m; i++) {
+      const {row, bound} = contacts[i];
+      deficit[i] = bound-dot(row,d);
+      for (let j = 0; j <= i; j++)
+        gram[i*m+j] = gram[j*m+i] = dot(row,contacts[j].response);
+    }
+    const tol = 1e-10*Math.max(norm(d),norm(deficit));
+    for (let mask = 0; mask < (1<<m); mask++) {
+      const active = [];
+      for (let i = 0; i < m; i++) if (mask & (1<<i)) active.push(i);
+      const k = active.length, matrix = vector(k*k);
+      for (let i = 0; i < k; i++) for (let j = 0; j <= i; j++)
+        matrix[i*k+j] = gram[active[i]*m+active[j]];
+      const l = cholesky(matrix, 0, k);
+      if (!l) continue;
+      const lambda = newtonStep(l, active.map(i => -deficit[i]));
+      if (!lambda.every(v => Number.isFinite(v) && v >= 0)) continue;
+      let feasible = true;
+      for (let i = 0; i < m; i++) {
+        let slack = -deficit[i];
+        for (let j = 0; j < k; j++) slack += gram[i*m+active[j]]*lambda[j];
+        if (!(slack >= -tol)) { feasible = false; break; }
+      }
+      if (!feasible) continue;
+      const result = seed.slice();
+      for (let j = 0; j < k; j++) {
+        const z = contacts[active[j]].response;
+        for (let i = 0; i < result.length; i++) result[i] += lambda[j]*z[i];
+      }
+      return result;
+    }
+    return null;
+  }
+
+  // Map the relative contact normal to master coordinates. A frozen part
+  // contributes to the measured gap but must never receive a displacement.
+  function contactRow({system, parts, basis}, {vertices, weights, normal}) {
+    const row = vector(system.n);
+    for (let j = 0; j < vertices.length; j++) {
+      const i = vertices[j];
+      if (parts && parts[i] !== system) continue;
+      const {index, coef} = basis[i];
+      for (let t = 0; t < index.length; t++) for (let k = 0; k < 3; k++)
+        row[3*index[t]+k] += weights[j]*coef[t]*normal[k];
+    }
+    const magnitude = norm(row);
+    if (!(magnitude > 1e-12)) return null;
+    for (let i = 0; i < row.length; i++) row[i] /= magnitude;
+    return {row, magnitude};
+  }
+
+  // All trials start at the same accepted pose. Discard the active set as
+  // soon as the step ends, including on cancellation or direction reversal.
+  function slidePredictor(input, beta, delta, scale, axes, retry) {
+    const prediction = tangentPrediction(input, beta, delta, scale, axes, retry, true);
+    if (!prediction) return null;
+    const contacts = [];
+    let previous = null;
+    return (plane, corrected, fraction = 1) => {
+      const mapped = contactRow(input, plane);
+      if (!mapped) return null;
+      const {row, magnitude} = mapped;
+      // Retain a tenth of the available gap. If nonlinear length correction
+      // closed it, account for that drift on the next trial.
+      const loss = corrected ? Math.max(0,dot(row,difference(previous,corrected))) : 0;
+      const bound = -0.9*plane.room/magnitude + 1.1*loss;
+      const match = contacts.find(c => dot(c.row,row) > 1-1e-8);
+      if (match) {
+        if (!(bound > match.bound)) return null;
+        match.bound = bound;
+      } else {
+        if (contacts.length >= 4) return null;
+        contacts.push({row, bound, response:prediction.responseToContact(row)});
+      }
+      previous = projectContacts(prediction.seed, beta, contacts);
+      if (previous && fraction<1) {
+        for (let i = 0; i < previous.length; i++) previous[i] = beta[i]+fraction*(previous[i]-beta[i]);
+      }
+      return previous;
+    };
   }
 
   function* correctDrag(input, beta, delta, scale, accept, valid, axes = null, retry = false) {
     const {system, direction} = input;
     let seed;
     if (axes) {
-      seed = tangentSeed(input, beta, delta, scale, axes, retry ? 0.35 : 0.125*input.motionWeight);
+      seed = tangentPrediction(input, beta, delta, scale, axes, retry)?.seed;
       if (!seed) return {rejected:true, iterations:0, trace:[]};
       // Let the UI yield or cancel after a costly factorization.
       if (!system.exact) yield 0;
@@ -597,11 +700,11 @@ const FoldSolver = (() => {
     },
     // H blocks store just xx, xy, xz, yy, yz, zz. Factor blocks are general
     // 3x3 matrices in row-major order, with lower triangular diagonals.
-    cholesky(matrix, damping, n, rows) {
+    cholesky(matrix, damping, n, rows, buffer = null) {
       // Even an unsuccessful factorization can overwrite the shared buffer.
       rows.factor.version++;
       const {order, start, rowIndex, rowStart, rowSlot, rowEnd, size, metric} = rows.factor;
-      const l = rows.factor.numeric ??= vector(9*size);
+      const l = buffer ?? (rows.factor.numeric ??= vector(9*size));
       const work = rows.factor.work ??= vector(3*n);
       for (let j = 0; j < order.length; j++) {
         for (let p = start[j]; p < start[j+1]; p++) {
@@ -805,5 +908,5 @@ const FoldSolver = (() => {
   function supportNodes(model) {
     return model.fixedFace == null ? [model.fixedNode] : model.faces[model.fixedFace-1];
   }
-  return {constraints, toMasters, coordinates, dragInput, correctDrag, correctDragSeed, edgeError, residualNorm, correct, correctSteps, supportNodes};
+  return {constraints, toMasters, coordinates, dragInput, correctDrag, correctDragSeed, slidePredictor, edgeError, residualNorm, correct, correctSteps, supportNodes};
 })();
