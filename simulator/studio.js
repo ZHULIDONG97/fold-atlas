@@ -25,7 +25,7 @@ const textByLanguage={
   }
 };
 let language="zh", hintKind="idle", hintNode=0;
-let model, fixedNodes, rows, beta, gesture=null, frame=0;
+let model, fixedNodes, rows, beta, dragRadius, gesture=null, frame=0;
 const touchPoints=new Map();
 
 function showHint(kind="idle",node=0) {
@@ -77,11 +77,18 @@ function openEditor() {
 }
 function activateModel(next) {
   editor.leave();camera.drawPattern=null;finish();
+  // Built-in models ship an orthonormal null-space basis; the solver works on its master-node form.
+  if(!next.sparse) next=next.masterForm||(next.masterForm=FoldSolver.toMasters(next));
   model=next;
   document.getElementById("reset").hidden=false;document.getElementById("export").hidden=false;
   editButton.hidden=false;labelDrawingEntry();
   canvas.setAttribute("aria-label",textByLanguage[language].canvas);
   fixedNodes=FoldSolver.supportNodes(model);
+  // Brush radius: the model's own, otherwise 1.5 mean crease lengths.
+  dragRadius=model.dragRadius||1.5*model.edges.reduce((sum,[a,b])=>{
+    const p=model.vertices[a-1],q=model.vertices[b-1];
+    return sum+Math.hypot(p[0]-q[0],p[1]-q[1],p[2]-q[2]);
+  },0)/model.edges.length;
   rows=FoldSolver.constraints(model,null);
   beta=Float64Array.from(model.initialBeta);
   camera.model=model;
@@ -98,22 +105,37 @@ function loadModel() {
 // Drive the picked point toward the cursor in the view plane. The depth component is free.
 // A bounded prediction and the project's LM correction produce each displayed configuration.
 function correctToward(node,target) {
+  const steps=dragSteps(node,target);
+  for(;;) {const step=steps.next();if(step.done) return step.value;}
+}
+function* dragSteps(node,target) {
   const [x,y]=camera.projected[node-1];
   const dx=target[0]-x, dy=target[1]-y;
   const distance=Math.hypot(dx,dy);
   if(distance<.65) return false;
   const delta=camera.worldDisplacement(dx,dy);
-  const row=model.basis[node-1];
-  const leverage=row.reduce((sum,b)=>sum+b*b,0);
+  const leverage=FoldSolver.leverage(model,node);
   if(leverage<1e-12) return false;
   // Normalize the modal prediction so a given cursor motion has the same units at every node.
   const increment=model.vertices.map(()=>[0,0,0]);
   increment[node-1]=delta;
-  let scale=Math.min(1,.14/Math.hypot(...delta))/leverage;
+  {
+    // A soft Gaussian brush moves the paper around the picked node, so the LM correction pulls
+    // the seed back far less than a single displaced node. Fixed nodes have zero basis rows.
+    const c=model.vertices[node-1];
+    model.vertices.forEach((p,i)=>{
+      const weight=Math.exp(-((Math.hypot(p[0]-c[0],p[1]-c[1],p[2]-c[2])/dragRadius)**2));
+      if(weight>1e-3) increment[i]=delta.map(v=>v*weight);
+    });
+  }
+  let scale=Math.min(1,(model.dragStep||.14)/Math.hypot(...delta))/leverage;
   for(let retry=0;retry<3;retry++,scale*=.35) {
     try {
       const seed=FoldSolver.predict(model,beta,increment,scale);
-      const solution=FoldSolver.correct(seed,rows);
+      // λ = 1e-8 and stopping once the configuration already passes the edge check (with a 2×
+      // margin) cut the LM tail on near-flat sheets; measured on the 12×12 squares-and-triangles.
+      const accept=b=>FoldSolver.edgeError(model,FoldSolver.coordinates(model,b))<=5e-5;
+      const solution=yield* FoldSolver.correctSteps(seed,rows,1e-8,false,accept);
       const points=FoldSolver.coordinates(model,solution.beta);
       // Publish only finite configurations with rigid edges.
       const error=FoldSolver.edgeError(model,points);
@@ -136,16 +158,30 @@ function correctToward(node,target) {
 function queueCorrection() {
   if(!frame) frame=requestAnimationFrame(updateDrag);
 }
+// Each frame spends at most a fixed budget on LM steps. A correction that needs longer carries
+// on in the next frame while the view (and the dashed cursor line) keeps redrawing.
+const FRAME_BUDGET=12;
+let job=null;
 function updateDrag() {
   frame=0;
-  if(!gesture?.node || !camera.target) return;
-  gesture.pending=false;
-  const more=correctToward(gesture.node,camera.target);
-  if(more) queueCorrection();
+  if(!gesture?.node || !camera.target) {job=null;return;}
+  if(!job) {gesture.pending=false;job=dragSteps(gesture.node,camera.target);}
+  const end=performance.now()+FRAME_BUDGET;
+  for(;;) {
+    const step=job.next();
+    if(step.done) {
+      job=null;
+      if(step.value || gesture.pending) queueCorrection();
+      return;
+    }
+    if(performance.now()>end) break;
+  }
+  camera.draw();
+  queueCorrection();
 }
 function clearDrag() {
   if(frame) cancelAnimationFrame(frame);
-  frame=0;
+  frame=0;job=null;
   gesture=null;camera.selected=null;camera.hovered=null;camera.target=null;
   showHint();delete canvas.dataset.cursor;
 }
@@ -237,6 +273,7 @@ canvas.addEventListener("pointerup",e=>{
     // A quick move and release can arrive between two animation frames.
     const [x,y]=localPoint(e);
     setTarget(x,y);
+    if(job) {for(let step=job.next();!step.done;step=job.next());job=null;}
     if(gesture.pending) correctToward(gesture.node,camera.target);
   }
   finish();

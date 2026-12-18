@@ -95,6 +95,62 @@ function paintPanels(ctx,tree,eye,project) {
   visit(tree);
 }
 
+// Large sheets: a depth-sorted painter's pass replaces the BSP tree. Their triangles are small
+// and nearly never interpenetrate, so centroid order is exact enough and stays interactive.
+const LARGE_MODEL=100;
+function paintSorted(ctx,model,points,eye,project) {
+  if (!model.paintCache) {
+    const flat=new Set();
+    (model.assignments||[]).forEach((kind,e)=>{if (kind==="F") flat.add(model.edges[e].slice().sort((a,b)=>a-b).join());});
+    model.paintCache=model.faces.map(ids=>ids.map((id,k)=>!flat.has([ids[(k+ids.length-1)%ids.length],id].sort((a,b)=>a-b).join())));
+  }
+  const screen=points.map(project), order=model.faces.map((ids,i)=>{
+    let depth=0;for (const id of ids) depth+=screen[id-1][2];
+    return [depth/ids.length,i];
+  }).sort((a,b)=>a[0]-b[0]);
+  ctx.lineWidth=.8;
+  for (const [,i] of order) {
+    const ids=model.faces[i], ink=model.paintCache[i], fixed=i+1===model.fixedFace;
+    const [p,q,r]=ids.map(id=>points[id-1]);
+    const u=q.map((v,k)=>v-p[k]), v=r.map((x,k)=>x-p[k]);
+    const cross=u.map((_,k)=>u[(k+1)%3]*v[(k+2)%3]-u[(k+2)%3]*v[(k+1)%3]);
+    const length=Math.hypot(...cross)||1, normal=cross.map(c=>c/length);
+    // Light both sides of the cloth the same way.
+    const facing=normal[0]*eye[0]+normal[1]*eye[1]+normal[2]*eye[2]<0?-1:1;
+    const light=Math.max(0,Math.min(1,.38+.88*facing*(-.76*normal[0]-.36*normal[1]+.48*normal[2])));
+    const dark=fixed?[158,111,55]:[48,98,78], bright=fixed?[249,218,154]:[224,236,199];
+    const fill="rgb("+dark.map((c,k)=>Math.round(c+(bright[k]-c)*light)).join(",")+")";
+    ctx.beginPath();
+    ids.forEach((id,k)=>{const [x,y]=screen[id-1];if (k) ctx.lineTo(x,y);else ctx.moveTo(x,y);});
+    ctx.closePath();ctx.fillStyle=fill;ctx.fill();ctx.strokeStyle=fill;ctx.stroke();
+    ctx.beginPath();
+    ids.forEach((id,k)=>{
+      if (!ink[k]) return;
+      const a=screen[ids[(k+ids.length-1)%ids.length]-1], b=screen[id-1];
+      ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);
+    });
+    ctx.strokeStyle=fixed?"#89683b":"rgba(55,95,75,.55)";ctx.stroke();
+  }
+}
+// Screen buckets limit the nodes-behind-paper test to nearby triangles.
+function hiddenNodes(view,projected,surfaces) {
+  const size=28, buckets=new Map();
+  surfaces.forEach(face=>{
+    for (let i=1;i<face.length-1;i++) {
+      const tri=[face[0],face[i],face[i+1]], pts=tri.map(id=>projected[id-1]);
+      const x0=Math.floor(Math.min(...pts.map(p=>p[0]))/size), x1=Math.floor(Math.max(...pts.map(p=>p[0]))/size);
+      const y0=Math.floor(Math.min(...pts.map(p=>p[1]))/size), y1=Math.floor(Math.max(...pts.map(p=>p[1]))/size);
+      for (let x=x0;x<=x1;x++) for (let y=y0;y<=y1;y++) {
+        const key=x+","+y;
+        if (!buckets.has(key)) buckets.set(key,[]);
+        buckets.get(key).push(tri);
+      }
+    }
+  });
+  return projected.map((p,index)=>!(buckets.get(Math.floor(p[0]/size)+","+Math.floor(p[1]/size))||[]).some(tri=>
+    !tri.includes(index+1) && view.behindTriangle(p,...tri.map(id=>projected[id-1]))));
+}
+
 class FoldView {
   constructor(canvas) {
     this.canvas=canvas;
@@ -159,16 +215,28 @@ class FoldView {
     const projected = points.map(project); this.projected = projected;
     const ground = Math.min(...points.map(p => p[2]))-.12;
     const shadow = points.map(([x,y,z]) => project([x+.13*(z-ground),y-.1*(z-ground),ground]));
-    ctx.save(); ctx.filter="blur(7px)";ctx.fillStyle="rgba(52,77,55,.10)";ctx.beginPath();
-    for (const face of model.faces) outline(face,shadow);
-    ctx.fill();ctx.restore(); ctx.lineJoin="round";
-    if (this.treePoints!==points || this.treeModel!==model) {
-      this.tree=panelTree(model,points,radius);
-      this.treePoints=points;this.treeModel=model;
+    // Blur the soft shadow on a quarter-size canvas: a full-resolution canvas filter costs
+    // over 100 ms a frame on high-DPI screens, which froze dragging together with the cursor line.
+    const q=4, sw=Math.ceil(w/q), sh=Math.ceil(h/q);
+    const off=this.shadowCanvas||(this.shadowCanvas=document.createElement("canvas"));
+    if (off.width!==sw || off.height!==sh) {off.width=sw;off.height=sh;}
+    const sctx=off.getContext("2d");
+    sctx.setTransform(1,0,0,1,0,0);sctx.clearRect(0,0,sw,sh);
+    sctx.setTransform(1/q,0,0,1/q,0,0);sctx.filter="blur("+(7/q)+"px)";sctx.fillStyle="rgba(52,77,55,.10)";sctx.beginPath();
+    for (const face of model.faces) face.forEach((id,k)=>{const [x,y]=shadow[id-1];if(k) sctx.lineTo(x,y);else sctx.moveTo(x,y);}),sctx.closePath();
+    sctx.fill();
+    ctx.drawImage(off,0,0,sw*q,sh*q); ctx.lineJoin="round";
+    const large=model.faces.length>LARGE_MODEL, eye=[-cp*sy,-cp*cy,sp];
+    if (large) paintSorted(ctx,model,points,eye,project);
+    else {
+      if (this.treePoints!==points || this.treeModel!==model) {
+        this.tree=panelTree(model,points,radius);
+        this.treePoints=points;this.treeModel=model;
+      }
+      paintPanels(ctx,this.tree,eye,project);
     }
-    paintPanels(ctx,this.tree,[-cp*sy,-cp*cy,sp],project);
     const surfaces=model.renderPieces ? model.renderPieces.map(piece=>piece.ids) : model.faces;
-    this.visible = projected.map((p,index) => !surfaces.some(face => {
+    this.visible = large ? hiddenNodes(this,projected,surfaces) : projected.map((p,index) => !surfaces.some(face => {
       if (face.includes(index+1)) return false;
       const a = projected[face[0]-1];
       for (let i=1; i<face.length-1; i++) {
@@ -183,7 +251,8 @@ class FoldView {
         circle(x,y,5,"#fbf3db","#856c42");
         ctx.fillStyle="#856c42";ctx.fillRect(x-1.5,y-1.5,3,3);
       } else {
-        circle(x,y,active?6:3.6,active?"#f2a778":"#f6f8eb",active?"#98512e":"#4c705d");
+        if (large && !active) {ctx.fillStyle="rgba(246,248,235,.85)";ctx.fillRect(x-1.3,y-1.3,2.6,2.6);}
+        else circle(x,y,active?6:3.6,active?"#f2a778":"#f6f8eb",active?"#98512e":"#4c705d");
       }
       if (active) {
         ctx.font='600 12px "Segoe UI",sans-serif';ctx.lineWidth=3;ctx.strokeStyle="#f3f5ea";

@@ -114,7 +114,7 @@ const CreasePattern = (() => {
     return faces;
   }
   // An orthonormal nullspace gives the solver the same per-axis affine coordinates as the library models.
-  function nullspace(rows,n) {
+  function nullspace(rows,n,masterForm=false) {
     const pivots=[];
     for (let col=0;col<n && pivots.length<rows.length;col++) {
       const rank=pivots.length;
@@ -129,6 +129,20 @@ const CreasePattern = (() => {
         for (let k=col;k<n;k++) rows[i][k]-=v*row[k];
       }
       pivots.push(col);
+    }
+    if (masterForm) {
+      // Master-node basis: the free columns of the reduced echelon form are master vertices,
+      // and each pivot (slave) vertex is the affine combination -rows[i] of the masters.
+      const isPivot=new Uint8Array(n);pivots.forEach(p=>isPivot[p]=1);
+      const masterVertex=[],slot=new Int32Array(n).fill(-1);
+      for (let j=0;j<n;j++) if (!isPivot[j]) {slot[j]=masterVertex.length;masterVertex.push(j);}
+      const basis=Array.from({length:n},(_,v)=>slot[v]>=0?{index:Int32Array.of(slot[v]),coef:Float64Array.of(1)}:{index:new Int32Array(0),coef:new Float64Array(0)});
+      pivots.forEach((p,i)=>{
+        const index=[],coef=[];
+        for (const j of masterVertex) if (Math.abs(rows[i][j])>1e-12) {index.push(slot[j]);coef.push(-rows[i][j]);}
+        basis[p]={index:Int32Array.from(index),coef:Float64Array.from(coef)};
+      });
+      return {basis,masterVertex:Int32Array.from(masterVertex)};
     }
     const columns=[];
     for (let j=0;j<n;j++) if (!pivots.includes(j)) {
@@ -168,12 +182,22 @@ const CreasePattern = (() => {
     }
     triangle(loop);return pieces;
   }
-  function build(draft) {
+  function build(draft,masterForm=true) {
     checkOutline(draft.outline);
     for (const stroke of draft.creases) checkCrease(...stroke,draft.outline);
     const {points,edges}=graph(draft),faces=findFaces(points,edges,draft.outline);
     const areas=faces.map(f=>area(f.map(i=>points[i])));
     const fixed=areas.indexOf(Math.max(...areas)),n=points.length;
+    if (faces.every(f=>f.length===3)) {
+      // All-triangle drawings: every free vertex is its own affine coordinate, so the solver's
+      // sparse Cholesky path applies and large hand-drawn sheets stay interactive.
+      const pinned=new Set(faces[fixed]),dof=new Int32Array(n).fill(-1);
+      let free=0;
+      for (let i=0;i<n;i++) if (!pinned.has(i)) dof[i]=free++;
+      return {sparse:true,dof,free,vertices:points.map(([x,y])=>[x,y,0]),faces:faces.map(f=>f.map(i=>i+1)),
+        fixedFace:fixed+1,edges:edges.map(e=>e.ends.map(i=>i+1)),assignments:edges.map(e=>e.boundary?"B":"U"),
+        renderPieces:faces.flatMap((f,i)=>renderPieces(f,points,i+1)),initialBeta:new Float64Array(3*free)};
+    }
     const rows=[],pairs=new Map(),pins=new Set(faces[fixed]);
     const blank=()=>new Float64Array(n);
     for (const p of pins) {const row=blank();row[p]=1;rows.push(row);}
@@ -189,6 +213,15 @@ const CreasePattern = (() => {
         const u=turn(points[a],points[i],points[c])/det,v=signed(i)/det,row=blank();
         row[i]=1;row[a]=u+v-1;row[b]=-u;row[c]=-v;rows.push(row);
       }
+    }
+    if (masterForm) {
+      // Master-node form keeps the affine basis sparse, so the solver's sparse Cholesky applies.
+      const {basis,masterVertex}=nullspace(rows,n,true);
+      return {sparse:true,masterRows:basis,masterVertex,free:masterVertex.length,
+        vertices:points.map(([x,y])=>[x,y,0]),faces:faces.map(f=>f.map(i=>i+1)),fixedFace:fixed+1,
+        edges:edges.map(e=>e.ends.map(i=>i+1)),assignments:edges.map(e=>e.boundary?"B":"U"),
+        renderPieces:faces.flatMap((f,i)=>renderPieces(f,points,i+1)),pairs:[...pairs.values()],
+        initialBeta:new Float64Array(3*masterVertex.length)};
     }
     const basis=nullspace(rows,n);
     for (const i of pins) basis[i].fill(0);

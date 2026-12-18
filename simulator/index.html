@@ -5,9 +5,9 @@
   <meta name="theme-color" content="#f3f5eb">
   <title>Rigid Origami Simulator · Fold Atlas</title>
   <link rel="stylesheet" href="studio.css">
-  <script defer src="models.js"></script><script defer src="solver.js"></script>
+  <script defer src="models.js"></script><script defer src="cloth.js"></script><script defer src="solver.js"></script>
   <script defer src="view.js"></script><script defer src="pattern.js"></script>
-  <script defer src="editor.js"></script><script defer src="studio.js"></script>
+  <script defer src="examples.js"></script><script defer src="editor.js"></script><script defer src="studio.js"></script>
 </head>
 <body>
 <main class="viewport" aria-label="实时折纸">
@@ -24,6 +24,8 @@
         <option value="yoshimura" data-en="Open Yoshimura strip">Yoshimura 开口折板</option><option value="eggbox" data-en="Eggbox">蛋盒折纸</option>
         <option value="accordion" data-en="Accordion strip">手风琴折带</option><option value="tray" data-en="Four-flap tray">四翼折盘</option>
         <option value="vertex8" data-en="Eight-crease vertex">八折线单顶点</option><option value="twinvertex" data-en="Coupled six-crease vertices">双六折线顶点</option>
+        <option value="cloth" data-en="Pleated cloth (large)">大规模褶皱布料</option>
+        <option value="checker" data-en="Squares and triangles 12×12">方格三角混合 12×12</option>
         <option value="custom" data-en="Draw your own…">自绘折纸…</option>
       </select>
       <button id="language" type="button" lang="en" aria-label="Switch to English" title="Switch to English">English</button>
