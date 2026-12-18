@@ -16,9 +16,9 @@ const textByLanguage={
     gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖动白点折叠 · 滑动空白旋转 · 双指缩放",
     drag:"正在拖动 P{n}",fixed:"固定节点 P{n}",onPanel:"P{n} 属于固定面板",
     keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制",
-    contactLabel:"面板接触",enableContact:"开启接触，防止穿透并允许贴面滑动",disableContact:"关闭接触，允许面板相互穿过",
+    contactLabel:"面板接触",enableContact:"开启接触，防止穿透，允许贴面滑动和顶推可动面板",disableContact:"关闭接触，允许面板相互穿过",
     contactInvalid:"无法开启接触 · 请先分开相交的面板或还原构型",
-    contact:"面板接触 · 可反向拖动分离",slide:"面板接触 · 沿接触面滑动"
+    contact:"面板接触 · 可反向拖动分离",slide:"面板接触 · 沿接触面滑动",push:"面板接触 · 正在顶推"
   },
   en:{
     title:"Live origami",models:"Choose an origami model",reset:"Reset model and view",exportFile:"Export current model as FOLD",
@@ -27,9 +27,9 @@ const textByLanguage={
     gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag a vertex to fold · Swipe background to rotate · Pinch to zoom",
     drag:"Dragging P{n}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
     keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction",
-    contactLabel:"Panel contact",enableContact:"Prevent crossings and allow sliding along panels",disableContact:"Allow panels to pass through each other",
+    contactLabel:"Panel contact",enableContact:"Prevent crossings and allow panels to slide and push each other",disableContact:"Allow panels to pass through each other",
     contactInvalid:"Contact stays off. Separate intersecting panels or reset the model first.",
-    contact:"Panels in contact · Drag back to separate",slide:"Sliding along a contact surface"
+    contact:"Panels in contact · Drag back to separate",slide:"Sliding along a contact surface",push:"Pushing another panel"
   }
 };
 let language="zh", hintKind="idle", hintNode=0;
@@ -200,7 +200,7 @@ function* dragSteps(node,target) {
         return total*input.motionWeight<=(1.85*step*length)**2;
       };
       if(solution.rejected || !usable(solution.beta,scale)) continue;
-      let candidate=solution.beta, sliding=false;
+      let candidate=solution.beta, sliding=false, pushed=null;
       if(contact) {
         let step=scale;
         let limit=yield* contact.limit(camera.points,points);
@@ -226,11 +226,18 @@ function* dragSteps(node,target) {
         const jam=drag.jam;
         const repeated=jam?.pose===beta && dx*jam.u+dy*jam.v>=jam.distance &&
           Math.abs(dx*jam.v-dy*jam.u)<.65;
-        if(project && !repeated && limit.plane && limit.fraction<.25 &&
-            (limit.fraction<minAdvance || limit.plane.room<=contact.epsilon)) {
+        let pair=project && !repeated && limit.plane && limit.fraction<.25
+          ? FoldSolver.contactInput(input,limit.plane,contact.epsilon) : null;
+        // After a joint rotation the two corrected panels can open a small
+        // gap. Continue only on a fresh CCD hit with that same part.
+        if(pair && (limit.fraction<minAdvance || limit.plane.room<=contact.epsilon ||
+            (pair.other && pair.other===drag.pushed && limit.plane.room*camera.scale<1))) {
           const stopError=cursorError(.9*limit.fraction);
+          // On long folds even the unconstrained point can advance by
+          // less than .01 pixel. Require a fraction of that useful motion.
+          const minGain=Math.min(.01,.02*Math.max(0,stopError-cursorError()));
           try {
-            const predict=FoldSolver.slidePredictor(input,beta,delta,step,axes,retry>0);
+            let predict=FoldSolver.slidePredictor(pair,beta,delta,step,axes,retry>0);
             let hit=limit, corrected=null, approx;
             for(let pass=0;predict && pass<4 && hit.plane;pass++) {
               // Backtrack the last two trials to reduce nonlinear drift.
@@ -243,14 +250,23 @@ function* dragSteps(node,target) {
               // A clear prediction never replaces the corrected sweep.
               if(contact.longScan) {
                 approx=FoldSolver.coordinates(model,seed,approx);
-                const check=yield* contact.limit(camera.points,approx,true);
+                const check=yield* contact.limit(camera.points,approx,true,!!pair.other);
                 if(check.plane) {hit=check;corrected=null;continue;}
               }
-              const next=yield* FoldSolver.correctDragSeed(input,seed,accept,valid,true);
-              if(!usable(next.beta,step*fraction) || cursorError()>=stopError-.01) break;
-              hit=yield* contact.limit(camera.points,points,contact.longScan);
+              const next=yield* FoldSolver.correctDragSeed(pair,seed,accept,valid,true);
+              if(!usable(next.beta,step*fraction) || cursorError()>=stopError-(pair.other?minGain:.01)) break;
+              const pushing=FoldSolver.transmitsPressure(pair,limit.plane,camera.points,points,contact.epsilon);
+              if(pair.other && !pushing) {
+                // A mobile part can still be rigid in the normal direction.
+                // Preserve tangential sliding within the same four-trial budget.
+                pair=input;hit=limit;corrected=null;
+                predict=FoldSolver.slidePredictor(input,beta,delta,step,axes,retry>0);
+                continue;
+              }
+              hit=yield* contact.limit(camera.points,points,contact.longScan,pushing);
               if(hit.fraction===1) {
                 candidate=next.beta;limit=hit;sliding=true;
+                if(pushing) pushed=pair.other || pair.system;
                 break;
               }
               corrected=next.beta;
@@ -275,8 +291,9 @@ function* dragSteps(node,target) {
       }
       beta=candidate;
       camera.points=points;
-      if(sliding) showHint("slide");
-      else if(!touching && (hintKind==="contact" || hintKind==="slide")) showHint(gesture?"drag":"keys",node);
+      drag.pushed=pushed;
+      if(sliding) showHint(pushed?"push":"slide");
+      else if(!touching && (hintKind==="contact" || hintKind==="slide" || hintKind==="push")) showHint(gesture?"drag":"keys",node);
       camera.draw();
       const p=camera.projected[node-1];
       const remaining=Math.hypot(target[0]-p[0],target[1]-p[1]);

@@ -177,12 +177,41 @@ const FoldContact = (() => {
     const change=Math.min(side*project(v,a,b,n),side*project(v,a,c,n),side*project(v,a,d,n));
     return start+change>margin;
   }
+  // A fixed separating axis may require many short intervals when both
+  // features turn together. Interpolate their two endpoint unit axes. Its
+  // length is <= 1, so a gap above the margin on this axis suffices.
+  // After subtracting the margin, each relative vertex projection is
+  // A(1-t)^2 + 2Bt(1-t) + Ct^2. It is positive if A,C>0 and B>-sqrt(AC).
+  function sweptProjection(p,q,i,j,u,v,margin) {
+    const A=project(p,i,j,u)-margin, C=project(q,i,j,v)-margin;
+    if (!(A>0 && C>0)) return false;
+    const twiceB=project(p,i,j,v)+project(q,i,j,u)-2*margin;
+    return twiceB>=0 || twiceB*twiceB<4*A*C;
+  }
+  function turningSeparation(state,ee,a,b,c,d,lo,hi) {
+    const {start,velocity:w,mid:q,normal:u,endNormal:v}=state;
+    const p=lo===0 ? start : (state.lower ??= floats(start.length));
+    if (lo!==0) {
+      at(p,start,w,a,lo); at(p,start,w,b,lo); at(p,start,w,c,lo); at(p,start,w,d,lo);
+    }
+    const pad=state.epsilon+state.roundoff;
+    const nu=axis(p,ee,a,b,c,d,u);
+    if (!(nu>pad)) return false;
+    at(q,start,w,a,hi); at(q,start,w,b,hi); at(q,start,w,c,hi); at(q,start,w,d,hi);
+    const nv=axis(q,ee,a,b,c,d,v);
+    if (!(nv>pad)) return false;
+    for (let k=0; k<3; k++) {u[k]/=nu;v[k]/=nv;}
+    return sweptProjection(p,q,a,c,u,v,pad) && sweptProjection(p,q,a,d,u,v,pad) &&
+      (ee ? sweptProjection(p,q,b,c,u,v,pad) && sweptProjection(p,q,b,d,u,v,pad)
+          : sweptProjection(p,q,a,b,u,v,pad));
+  }
   function firstHit(state,ee,a,b,c,d,lo,hi,depth) {
     const {start,velocity,mid,normal,epsilon}=state, t=(lo+hi)/2, half=(hi-lo)/2;
     at(mid,start,velocity,a,t); at(mid,start,velocity,b,t);
     at(mid,start,velocity,c,t); at(mid,start,velocity,d,t);
     const margin=epsilon*axis(mid,ee,a,b,c,d,normal);
     if (separatedPair(mid,velocity,ee,a,b,c,d,normal,half,margin)) return 1;
+    if (state.coupled && turningSeparation(state,ee,a,b,c,d,lo,hi)) return 1;
     // The left endpoint of an unresolved interval is a conservative bound.
     if (!depth || --state.remaining<=0) return lo;
     const left=firstHit(state,ee,a,b,c,d,lo,t,depth-1);
@@ -540,7 +569,9 @@ const FoldContact = (() => {
 
     // For a slide trial, any obstruction rejects the entire step. In this
     // mode only a result of 1 certifies motion, never a partial fraction.
-    *limit(from,to,anyHit=false) {
+    *limit(from,to,anyHit=false,coupled=false) {
+      this.coupled=coupled;
+      if (coupled) this.endNormal ??= floats(3);
       const {start,velocity,mesh}=this;
       flatten(from,start); flatten(to,velocity);
       if (this.frame) {

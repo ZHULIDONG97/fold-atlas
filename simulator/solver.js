@@ -313,13 +313,52 @@ const FoldSolver = (() => {
     return null;
   }
 
-  // Map the relative contact normal to master coordinates. A frozen part
-  // contributes to the measured gap but must never receive a displacement.
-  function contactRow({system, parts, basis}, {vertices, weights, normal}) {
+  // The first blocking feature may put another mobile part under pressure.
+  // Combine only those two parts for this prediction and its correction.
+  // They already have independent blocks in the shared sparse factor.
+  function contactInput(input, plane, epsilon) {
+    const {parts, system} = input;
+    if (!parts) return input;
+    let other = null, driven = false;
+    for (let j=0; j<plane.vertices.length; j++) {
+      const part = parts[plane.vertices[j]];
+      if (!part || Math.abs(plane.weights[j]) <= 1e-12) continue;
+      if (part === system) { driven = true; continue; }
+      if (other && other !== part) return input;
+      other = part;
+    }
+    if (!other || !driven) return input;
+    if (input.pair?.other === other) return input.pair;
+    const joined = {...system, indices:system.indices.concat(other.indices),
+      count:system.count+other.count, scale:Math.max(system.scale,other.scale),
+      vertexScale:Math.max(system.vertexScale,other.vertexScale)};
+    return input.pair = {system:joined,driver:system,other,parts,clearance:.1*epsilon,
+      picked:input.picked,motionWeight:input.motionWeight,basis:input.basis};
+  }
+
+  // Positive contributions increase the gap. Across independent parts the
+  // picked part must compress the gap and the other must yield. Within one
+  // connected sheet either feature can lead. The weights have opposite
+  // signs on the two sides, so we can distinguish a push from a slide.
+  function transmitsPressure({parts,driver,other}, {vertices,weights,normal}, from,to,epsilon) {
+    let drive=0, response=0;
+    for (let j=0; j<vertices.length; j++) {
+      const i=vertices[j];
+      let shift=0;
+      for (let k=0;k<3;k++) shift+=normal[k]*(to[i][k]-from[i][k]);
+      if (other ? parts[i]===driver : weights[j]>0) drive+=weights[j]*shift;
+      else response+=weights[j]*shift;
+    }
+    const tol=epsilon*.01;
+    return (drive < -tol && response > tol) || (!other && response < -tol && drive > tol);
+  }
+
+  // Fixed vertices still affect the gap. They have no motion coordinates.
+  function contactRow({system, parts, basis, driver=system, other}, {vertices, weights, normal}) {
     const row = vector(system.n);
     for (let j = 0; j < vertices.length; j++) {
       const i = vertices[j];
-      if (parts && parts[i] !== system) continue;
+      if (parts && parts[i] !== driver && parts[i] !== other) continue;
       const {index, coef} = basis[i];
       for (let t = 0; t < index.length; t++) for (let k = 0; k < 3; k++)
         row[3*index[t]+k] += weights[j]*coef[t]*normal[k];
@@ -344,7 +383,9 @@ const FoldSolver = (() => {
       // Retain a tenth of the available gap. If nonlinear length correction
       // closed it, account for that drift on the next trial.
       const loss = corrected ? Math.max(0,dot(row,difference(previous,corrected))) : 0;
-      const bound = -0.9*plane.room/magnitude + 1.1*loss;
+      // Two rotating parts can use up the slack during length correction.
+      // Leave an extra tenth of the CCD tolerance on a joint trial.
+      const bound = ((input.clearance || 0)-0.9*plane.room)/magnitude + 1.1*loss;
       const match = contacts.find(c => dot(c.row,row) > 1-1e-8);
       if (match) {
         if (!(bound > match.bound)) return null;
@@ -908,5 +949,5 @@ const FoldSolver = (() => {
   function supportNodes(model) {
     return model.fixedFace == null ? [model.fixedNode] : model.faces[model.fixedFace-1];
   }
-  return {constraints, toMasters, coordinates, dragInput, correctDrag, correctDragSeed, slidePredictor, edgeError, residualNorm, correct, correctSteps, supportNodes};
+  return {constraints, toMasters, coordinates, dragInput, correctDrag, correctDragSeed, contactInput, transmitsPressure, slidePredictor, edgeError, residualNorm, correct, correctSteps, supportNodes};
 })();
