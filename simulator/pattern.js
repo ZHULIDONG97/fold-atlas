@@ -65,15 +65,39 @@ const CreasePattern = (() => {
   function graph(draft) {
     const boundary=sides(draft.outline),segments=boundary.concat(draft.creases);
     const cuts=segments.map(([a,b])=>[a,b]);
+    // Short, disjoint strokes need no intersection test. Include the tolerance
+    // used for both endpoint distances and parameters along long segments.
+    const bounds=segments.map(([a,b])=>{
+      const pad=eps*Math.max(1,Math.abs(b[0]-a[0]),Math.abs(b[1]-a[1]));
+      return [Math.min(a[0],b[0])-pad,Math.max(a[0],b[0])+pad,
+              Math.min(a[1],b[1])-pad,Math.max(a[1],b[1])+pad];
+    });
     for (let i=0;i<segments.length;i++) for (let j=i+1;j<segments.length;j++) {
+      const a=bounds[i],b=bounds[j];
+      if (a[0]>b[1] || b[0]>a[1] || a[2]>b[3] || b[2]>a[3]) continue;
       const hits=intersections(...segments[i],...segments[j]);
       cuts[i].push(...hits);cuts[j].push(...hits);
     }
-    const points=[],edges=new Map();
+    // Merge junctions in nearby cells, preserving the earliest vertex ID
+    // even when more than one previously inserted point is within epsilon.
+    const points=[],edges=new Map(),bins=new Map();
     function id(p) {
-      const i=points.findIndex(q=>dist(p,q)<eps);
-      if (i>=0) return i;
-      points.push(p);return points.length-1;
+      const x=Math.floor(p[0]/eps),y=Math.floor(p[1]/eps);
+      let first=points.length;
+      for (let dx=-1;dx<=1;dx++) {
+        const column=bins.get(x+dx);
+        if (!column) continue;
+        for (let dy=-1;dy<=1;dy++) {
+          const bucket=column.get(y+dy);
+          if (bucket) for (const i of bucket) if (i<first && dist(p,points[i])<eps) first=i;
+        }
+      }
+      if (first<points.length) return first;
+      if (!bins.has(x)) bins.set(x,new Map());
+      const column=bins.get(x);
+      if (!column.has(y)) column.set(y,[]);
+      column.get(y).push(first);
+      points.push(p);return first;
     }
     cuts.forEach((cut,i)=>{
       const a=segments[i][0];
@@ -113,20 +137,37 @@ const CreasePattern = (() => {
     if (Math.abs(total-paperArea)>1e-7*paperArea) throw Error("openCrease");
     return faces;
   }
-  // An orthonormal nullspace gives the solver the same per-axis affine coordinates as the library models.
-  function nullspace(rows,n,masterForm=false) {
+  // On a poorly conditioned drawing, try eliminating vertices that belong
+  // to only one non-triangular panel first, then their panel neighbours.
+  function panelOrder(faces,n) {
+    const panels=Array.from({length:n},()=>[]);
+    for (const face of faces) if (face.length>3) for (const i of face) panels[i].push(face);
+    const queue=new Set(),visited=new Set();
+    for (let i=0;i<n;i++) if (panels[i].length===1) queue.add(i);
+    for (const i of queue) for (const face of panels[i]) if (!visited.has(face)) {
+      visited.add(face);
+      for (const j of face) queue.add(j);
+    }
+    for (let i=0;i<n;i++) queue.add(i);
+    return [...queue];
+  }
+
+  function nullspace(rows,n,masterForm=false,order=null) {
     const pivots=[];
-    for (let col=0;col<n && pivots.length<rows.length;col++) {
-      const rank=pivots.length;
+    for (let step=0;step<n && pivots.length<rows.length;step++) {
+      const col=order ? order[step] : step, rank=pivots.length;
       let best=rank;
       for (let i=rank+1;i<rows.length;i++) if (Math.abs(rows[i][col])>Math.abs(rows[best][col])) best=i;
       if (Math.abs(rows[best][col])<1e-9) continue;
       [rows[rank],rows[best]]=[rows[best],rows[rank]];
       const row=rows[rank],factor=row[col];
-      for (let k=col;k<n;k++) row[k]/=factor;
+      // Most affine equations initially involve only the corners of one panel.
+      const active=[];
+      for (let k=order?0:col;k<n;k++) if (row[k]) {row[k]/=factor;active.push(k);}
       for (let i=0;i<rows.length;i++) if (i!==rank) {
         const v=rows[i][col];
-        for (let k=col;k<n;k++) rows[i][k]-=v*row[k];
+        if (!v) continue;
+        for (const k of active) rows[i][k]-=v*row[k];
       }
       pivots.push(col);
     }
@@ -137,12 +178,17 @@ const CreasePattern = (() => {
       const masterVertex=[],slot=new Int32Array(n).fill(-1);
       for (let j=0;j<n;j++) if (!isPivot[j]) {slot[j]=masterVertex.length;masterVertex.push(j);}
       const basis=Array.from({length:n},(_,v)=>slot[v]>=0?{index:Int32Array.of(slot[v]),coef:Float64Array.of(1)}:{index:new Int32Array(0),coef:new Float64Array(0)});
+      let peak=0,work=0;
       pivots.forEach((p,i)=>{
         const index=[],coef=[];
-        for (const j of masterVertex) if (Math.abs(rows[i][j])>1e-12) {index.push(slot[j]);coef.push(-rows[i][j]);}
+        for (const j of masterVertex) if (Math.abs(rows[i][j])>1e-12) {
+          peak=Math.max(peak,Math.abs(rows[i][j]));
+          index.push(slot[j]);coef.push(-rows[i][j]);
+        }
+        work+=index.length*index.length;
         basis[p]={index:Int32Array.from(index),coef:Float64Array.from(coef)};
       });
-      return {basis,masterVertex:Int32Array.from(masterVertex)};
+      return {basis,masterVertex:Int32Array.from(masterVertex),peak,work};
     }
     const columns=[];
     for (let j=0;j<n;j++) if (!pivots.includes(j)) {
@@ -182,10 +228,10 @@ const CreasePattern = (() => {
     }
     triangle(loop);return pieces;
   }
-  function build(draft,masterForm=true) {
+  function build(draft,masterForm=true,mesh=null) {
     checkOutline(draft.outline);
     for (const stroke of draft.creases) checkCrease(...stroke,draft.outline);
-    const {points,edges}=graph(draft),faces=findFaces(points,edges,draft.outline);
+    const {points,edges}=mesh || graph(draft),faces=findFaces(points,edges,draft.outline);
     const areas=faces.map(f=>area(f.map(i=>points[i])));
     const fixed=areas.indexOf(Math.max(...areas)),n=points.length;
     if (faces.every(f=>f.length===3)) {
@@ -198,32 +244,43 @@ const CreasePattern = (() => {
         fixedFace:fixed+1,edges:edges.map(e=>e.ends.map(i=>i+1)),assignments:edges.map(e=>e.boundary?"B":"U"),
         renderPieces:faces.flatMap((f,i)=>renderPieces(f,points,i+1)),initialBeta:new Float64Array(3*free)};
     }
-    const rows=[],pairs=new Map(),pins=new Set(faces[fixed]);
-    const blank=()=>new Float64Array(n);
-    for (const p of pins) {const row=blank();row[p]=1;rows.push(row);}
-    for (const face of faces) {
-      // Wide reference triangle keeps barycentric equations well-conditioned, including collinear crease tips.
-      const a=face[0];
-      const b=face.reduce((best,i)=>dist(points[a],points[i])>dist(points[a],points[best])?i:best,a);
-      const signed=i=>turn(points[a],points[b],points[i]);
-      const c=face.reduce((best,i)=>Math.abs(signed(i))>Math.abs(signed(best))?i:best,a);
-      const det=signed(c);
-      for (const [i,j] of [[a,b],[b,c],[c,a]]) if (!pins.has(i)||!pins.has(j)) pairs.set(edgeKey(i,j),[i+1,j+1]);
-      for (const i of face) if (i!==a && i!==b && i!==c && face!==faces[fixed]) {
-        const u=turn(points[a],points[i],points[c])/det,v=signed(i)/det,row=blank();
-        row[i]=1;row[a]=u+v-1;row[b]=-u;row[c]=-v;rows.push(row);
+    const pairs=new Map(),pins=new Set(faces[fixed]);
+    function affineBasis(order) {
+      const rows=[];
+      const blank=()=>new Float64Array(n);
+      for (const p of pins) {const row=blank();row[p]=1;rows.push(row);}
+      for (const face of faces) {
+        // Wide reference triangle keeps barycentric equations well-conditioned, including collinear crease tips.
+        const a=face[0];
+        const b=face.reduce((best,i)=>dist(points[a],points[i])>dist(points[a],points[best])?i:best,a);
+        const signed=i=>turn(points[a],points[b],points[i]);
+        const c=face.reduce((best,i)=>Math.abs(signed(i))>Math.abs(signed(best))?i:best,a);
+        const det=signed(c);
+        for (const [i,j] of [[a,b],[b,c],[c,a]]) if (!pins.has(i)||!pins.has(j)) pairs.set(edgeKey(i,j),[i+1,j+1]);
+        for (const i of face) if (i!==a && i!==b && i!==c && face!==faces[fixed]) {
+          const u=turn(points[a],points[i],points[c])/det,v=signed(i)/det,row=blank();
+          row[i]=1;row[a]=u+v-1;row[b]=-u;row[c]=-v;rows.push(row);
+        }
       }
+      return nullspace(rows,n,masterForm,order);
     }
+    let result=affineBasis();
     if (masterForm) {
-      // Master-node form keeps the affine basis sparse, so the solver's sparse Cholesky applies.
-      const {basis,masterVertex}=nullspace(rows,n,true);
+      // Large coefficients magnify drag errors. Only switch if the rank
+      // is unchanged and the estimated quadratic assembly work does not grow.
+      if (result.peak>4) {
+        const other=affineBasis(panelOrder(faces,n));
+        if (other.masterVertex.length===result.masterVertex.length &&
+            other.peak<result.peak && other.work<=result.work) result=other;
+      }
+      const {basis,masterVertex}=result;
       return {sparse:true,masterRows:basis,masterVertex,free:masterVertex.length,
         vertices:points.map(([x,y])=>[x,y,0]),faces:faces.map(f=>f.map(i=>i+1)),fixedFace:fixed+1,
         edges:edges.map(e=>e.ends.map(i=>i+1)),assignments:edges.map(e=>e.boundary?"B":"U"),
         renderPieces:faces.flatMap((f,i)=>renderPieces(f,points,i+1)),pairs:[...pairs.values()],
         initialBeta:new Float64Array(3*masterVertex.length)};
     }
-    const basis=nullspace(rows,n);
+    const basis=result;
     for (const i of pins) basis[i].fill(0);
     return {vertices:points.map(([x,y])=>[x,y,0]),faces:faces.map(f=>f.map(i=>i+1)),fixedFace:fixed+1,
       edges:edges.map(e=>e.ends.map(i=>i+1)),assignments:edges.map(e=>e.boundary?"B":"U"),

@@ -116,36 +116,39 @@ function* dragSteps(node,target) {
   const delta=camera.worldDisplacement(dx,dy);
   const leverage=FoldSolver.leverage(model,node);
   if(leverage<1e-12) return false;
-  // The reference geometry and Gaussian radius stay fixed during a drag.
-  // Cache the projected weights only for the current picked node.
-  const drag=gesture?.node===node ? gesture : null;
-  let brush=drag?.brush, increment;
-  if(!brush) {
+  // Reference geometry and node stay fixed for this gesture. Cache the
+  // ordinary brush too, including when a projected solve falls back to it.
+  const drag=gesture?.node===node ? gesture : {};
+  if(!drag.weights) {
     const c=model.vertices[node-1];
-    const weights=model.vertices.map(p=>{
+    drag.weights=model.vertices.map(p=>{
       const w=Math.exp(-((Math.hypot(p[0]-c[0],p[1]-c[1],p[2]-c[2])/dragRadius)**2));
       return w>1e-3 ? w : 0;
     });
-    if(model.projectDrag) {
-      brush=FoldSolver.projectBrush(model,node,weights);
-      if(drag) drag.brush=brush;
-    }
-    if(!brush) increment=weights.map(w=>w ? delta.map(v=>v*w) : [0,0,0]);
+    if(rows.projectDrag) drag.brush=FoldSolver.projectBrush(model,node,drag.weights);
   }
+  const {brush,weights}=drag;
+  const increment=brush ? null : weights.map(w=>w ? delta.map(v=>v*w) : [0,0,0]);
   // The projected brush already has unit response at the picked vertex.
   let scale=Math.min(1,(model.dragStep||.14)/Math.hypot(...delta))/(brush ? 1 : leverage);
   for(let retry=0;retry<3;retry++,scale*=.35) {
     try {
       const seed=brush ? beta.map((b,i)=>b+scale*delta[i%3]*brush[Math.floor(i/3)])
         : FoldSolver.predict(model,beta,increment,scale);
-      // λ = 1e-8 and stopping once the configuration already passes the edge check (with a 2×
-      // margin) cut the LM tail on near-flat sheets; measured on the 12×12 squares-and-triangles.
-      const accept=b=>FoldSolver.edgeError(model,FoldSolver.coordinates(model,b))<=5e-5;
-      const solution=yield* FoldSolver.correctSteps(seed,rows,1e-8,false,accept);
-      const points=FoldSolver.coordinates(model,solution.beta);
-      // Publish only finite configurations with rigid edges.
-      const error=FoldSolver.edgeError(model,points);
-      if(!(error<=1e-4)) continue;
+      // Check each candidate once, in a buffer separate from the visible mesh.
+      // A small normalized residual can still fail the absolute length test.
+      let checked,points,error;
+      const edgeError=b=>{
+        if(checked!==b) {
+          points=FoldSolver.coordinates(model,b,points);
+          error=FoldSolver.edgeError(model,points);
+          checked=b;
+        }
+        return error;
+      };
+      const accept=b=>edgeError(b)<=5e-5, valid=b=>edgeError(b)<=1e-4;
+      const solution=yield* FoldSolver.correctSteps(seed,rows,1e-8,false,accept,valid);
+      if(!valid(solution.beta)) continue;
       beta=solution.beta;
       camera.points=points;
       camera.draw();
@@ -177,7 +180,8 @@ function updateDrag() {
     const step=job.next();
     if(step.done) {
       job=null;
-      if(step.value || gesture.pending) queueCorrection();
+      if(gesture.released && !gesture.pending) finish();
+      else if(step.value || gesture.pending) queueCorrection();
       return;
     }
     if(performance.now()>end) break;
@@ -225,6 +229,7 @@ function setTarget(x,y) {
   queueCorrection();
 }
 canvas.addEventListener("pointerdown",e=>{
+  if(gesture?.released) finish();
   const touch=e.pointerType==="touch";
   if(e.button!==0 || (gesture && !(touch && touchPoints.size))) return;
   const [x,y]=localPoint(e);
@@ -279,8 +284,15 @@ canvas.addEventListener("pointerup",e=>{
     // A quick move and release can arrive between two animation frames.
     const [x,y]=localPoint(e);
     setTarget(x,y);
-    if(job) {for(let step=job.next();!step.done;step=job.next());job=null;}
-    if(gesture.pending) correctToward(gesture.node,camera.target);
+    if(job || gesture.pending) {
+      // Finish the last target within the same frame budget as a live drag.
+      // The browser releases pointer capture automatically on pointerup.
+      touchPoints.delete(e.pointerId);
+      gesture.pointer=null;gesture.released=true;
+      if(frame) cancelAnimationFrame(frame);
+      updateDrag();
+      return;
+    }
   }
   finish();
 });
@@ -295,10 +307,12 @@ canvas.addEventListener("pointerleave",()=>{
 });
 canvas.addEventListener("wheel",e=>{
   e.preventDefault();
+  if(gesture?.released) finish();
   if(gesture) return;
   setZoom(camera.zoom*Math.exp(-Math.sign(e.deltaY)*.1));
 },{passive:false});
 canvas.addEventListener("keydown",e=>{
+  if(gesture?.released) finish();
   if(gesture) return;
   const key=e.key;
   if(!["[","]","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","+","=","-","Home","Escape"].includes(key)) return;

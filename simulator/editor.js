@@ -74,6 +74,7 @@ class PatternEditor {
   }
   empty() {return {outline:[],creases:[],closed:false};}
   refreshGraph() {
+    this.builtModel=null;
     this.mesh=this.draft.closed ? CreasePattern.graph(this.draft) : {points:this.draft.outline,edges:[]};
   }
   open() {
@@ -116,7 +117,8 @@ class PatternEditor {
       if (which==="new") this.change(this.empty());
       if (which==="build") {
         if (this.pending) {this.update();return;}
-        const model=CreasePattern.build(this.draft);
+        // The editor already split the current strokes when the draft changed.
+        const model=this.builtModel ??= CreasePattern.build(this.draft,true,this.mesh);
         this.onBuild(model);this.canvas.focus({preventScroll:true});return;
       }
     } catch (e) {this.error=e.message;}
