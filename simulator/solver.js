@@ -209,7 +209,7 @@ const FoldSolver = (() => {
       motionWeight = Math.min(1, Math.max(0.2, 4*gain));
       for (let i = 0; i < direction.length; i++) direction[i] /= gain;
     }
-    return {system, direction, picked, motionWeight, parts: rows.parts, basis: model.masterRows};
+    return {system, direction, picked, motionWeight, parts: rows.parts, basis: model.masterRows, rows};
   }
 
   // C reads the picked point in the view plane, G = BᵀB measures motion of
@@ -230,7 +230,11 @@ const FoldSolver = (() => {
     } else {
       // A full Newton correction also has residual-curvature terms. Exclude
       // those from the predictor even when the correction needs them.
-      const {hessian} = sparse.evaluate(system, beta, beta, 0, true, false);
+      // Independent parts occupy disjoint blocks. During contact, factor the
+      // tangent once even if later hits introduce more blocks. Only the
+      // picked point and reached contact rows put anything on the RHS.
+      const tangent = sliding && input.parts ? input.rows : system;
+      const {hessian} = sparse.evaluate(tangent, beta, beta, 0, true, false);
       tau = 1e-6*system.vertexScale;
       // A new blocking feature may appear after Newton overwrites its own
       // factor. Keep one separate tangent factor only during contact drags.
@@ -274,35 +278,60 @@ const FoldSolver = (() => {
   }
 
   // Solve A d >= b in the same tangent metric as the point prediction.
-  // The dual has at most four unknowns. Enumerate its active subsets to
-  // drop separating contacts and skip singular sets of duplicate normals.
-  function projectContacts(seed, beta, contacts) {
-    const m = contacts.length, gram = vector(m*m), deficit = vector(m);
-    const d = difference(seed, beta);
-    for (let i = 0; i < m; i++) {
-      const {row, bound} = contacts[i];
-      deficit[i] = bound-dot(row,d);
-      for (let j = 0; j <= i; j++)
-        gram[i*m+j] = gram[j*m+i] = dot(row,contacts[j].response);
+  // A moving stack usually compresses every link. Try that set first.
+  function projectContacts(seed, distance, contacts) {
+    // The common two-panel drag only needs a scalar unilateral solve.
+    if (contacts.length === 1) {
+      const {motion,bound,gram,response} = contacts[0], gap = motion-bound;
+      if (gap >= 0) return seed.slice();
+      const lambda = -gap/gram[0];
+      if (!(lambda > 0 && Number.isFinite(lambda))) return null;
+      const result = seed.slice();
+      for (let i = 0; i < result.length; i++) result[i] += lambda*response[i];
+      return result;
     }
-    const tol = 1e-10*Math.max(norm(d),norm(deficit));
-    for (let mask = 0; mask < (1<<m); mask++) {
+    const m = contacts.length, deficit = contacts.map(c => c.bound-c.motion);
+    const tol = 1e-10*Math.max(distance,norm(deficit));
+    const gram = (i,j) => i>=j ? contacts[i].gram[j] : contacts[j].gram[i];
+    const full = (1<<m)-1;
+    // Keep the exhaustive fallback for small sets. For more rows, drop a
+    // tensile contact or add the most violated constraint at each pivot.
+    // Cap the work and reject unresolved systems rather than trying 2^m sets.
+    const small = m<=4, budget = small ? full+1 : 2*m+2;
+    let mask = full, visited;
+    for (let trial = 0; trial < budget; trial++) {
+      if (small && trial) mask = trial-1;
+      if (!small && trial) {
+        if (mask===full || visited?.includes(mask)) return null;
+        (visited ??= []).push(mask);
+      }
       const active = [];
       for (let i = 0; i < m; i++) if (mask & (1<<i)) active.push(i);
       const k = active.length, matrix = vector(k*k);
       for (let i = 0; i < k; i++) for (let j = 0; j <= i; j++)
-        matrix[i*k+j] = gram[active[i]*m+active[j]];
+        matrix[i*k+j] = gram(active[i],active[j]);
       const l = cholesky(matrix, 0, k);
-      if (!l) continue;
+      if (!l) {
+        // Redundant normals can make the full set singular. Rebuild the
+        // active set from the actually violated rows.
+        mask = 0;
+        continue;
+      }
       const lambda = newtonStep(l, active.map(i => -deficit[i]));
-      if (!lambda.every(v => Number.isFinite(v) && v >= 0)) continue;
-      let feasible = true;
+      let drop = -1;
+      for (let j = 0; j < k; j++) {
+        if (!Number.isFinite(lambda[j])) return null;
+        if (lambda[j] < 0 && (drop < 0 || lambda[j] < lambda[drop])) drop = j;
+      }
+      if (drop >= 0) { mask &= ~(1<<active[drop]); continue; }
+      let enter = -1, worst = -tol;
       for (let i = 0; i < m; i++) {
         let slack = -deficit[i];
-        for (let j = 0; j < k; j++) slack += gram[i*m+active[j]]*lambda[j];
-        if (!(slack >= -tol)) { feasible = false; break; }
+        for (let j = 0; j < k; j++) slack += gram(i,active[j])*lambda[j];
+        if (!Number.isFinite(slack)) return null;
+        if (slack < worst) { worst = slack; enter = i; }
       }
-      if (!feasible) continue;
+      if (enter >= 0) { mask |= 1<<enter; continue; }
       const result = seed.slice();
       for (let j = 0; j < k; j++) {
         const z = contacts[active[j]].response;
@@ -313,9 +342,13 @@ const FoldSolver = (() => {
     return null;
   }
 
-  // The first blocking feature may put another mobile part under pressure.
-  // Combine only those two parts for this prediction and its correction.
-  // They already have independent blocks in the shared sparse factor.
+  function included(input, part) {
+    return part === (input.driver || input.system) || part === input.other || input.members?.includes(part);
+  }
+
+  // Expand the correction one independent part at a time. A fresh contact
+  // must connect it to the picked part or to a part already being pushed.
+  // Cache the index lists, never the pressures or the set active next step.
   function contactInput(input, plane, epsilon) {
     const {parts, system} = input;
     if (!parts) return input;
@@ -323,7 +356,7 @@ const FoldSolver = (() => {
     for (let j=0; j<plane.vertices.length; j++) {
       const part = parts[plane.vertices[j]];
       if (!part || Math.abs(plane.weights[j]) <= 1e-12) continue;
-      if (part === system) { driven = true; continue; }
+      if (included(input,part)) { driven = true; continue; }
       if (other && other !== part) return input;
       other = part;
     }
@@ -332,21 +365,23 @@ const FoldSolver = (() => {
     const joined = {...system, indices:system.indices.concat(other.indices),
       count:system.count+other.count, scale:Math.max(system.scale,other.scale),
       vertexScale:Math.max(system.vertexScale,other.vertexScale)};
-    return input.pair = {system:joined,driver:system,other,parts,clearance:.1*epsilon,
-      picked:input.picked,motionWeight:input.motionWeight,basis:input.basis};
+    const driver = input.driver || system;
+    const members = input.other ? (input.members || [driver,input.other]).concat(other) : null;
+    return input.pair = {system:joined,driver,other,members,parts,clearance:.1*epsilon,
+      picked:input.picked,motionWeight:input.motionWeight,basis:input.basis,rows:input.rows};
   }
 
   // Positive contributions increase the gap. Across independent parts the
   // picked part must compress the gap and the other must yield. Within one
   // connected sheet either feature can lead. The weights have opposite
   // signs on the two sides, so we can distinguish a push from a slide.
-  function transmitsPressure({parts,driver,other}, {vertices,weights,normal}, from,to,epsilon) {
+  function transmitsPressure({parts,other}, {vertices,weights,normal}, from,to,epsilon) {
     let drive=0, response=0;
     for (let j=0; j<vertices.length; j++) {
       const i=vertices[j];
       let shift=0;
       for (let k=0;k<3;k++) shift+=normal[k]*(to[i][k]-from[i][k]);
-      if (other ? parts[i]===driver : weights[j]>0) drive+=weights[j]*shift;
+      if (other ? parts[i]!==other : weights[j]>0) drive+=weights[j]*shift;
       else response+=weights[j]*shift;
     }
     const tol=epsilon*.01;
@@ -354,11 +389,12 @@ const FoldSolver = (() => {
   }
 
   // Fixed vertices still affect the gap. They have no motion coordinates.
-  function contactRow({system, parts, basis, driver=system, other}, {vertices, weights, normal}) {
+  function contactRow(input, {vertices, weights, normal}) {
+    const {system, parts, basis}=input;
     const row = vector(system.n);
     for (let j = 0; j < vertices.length; j++) {
       const i = vertices[j];
-      if (parts && parts[i] !== driver && parts[i] !== other) continue;
+      if (parts && !included(input,parts[i])) continue;
       const {index, coef} = basis[i];
       for (let t = 0; t < index.length; t++) for (let k = 0; k < 3; k++)
         row[3*index[t]+k] += weights[j]*coef[t]*normal[k];
@@ -374,32 +410,70 @@ const FoldSolver = (() => {
   function slidePredictor(input, beta, delta, scale, axes, retry) {
     const prediction = tangentPrediction(input, beta, delta, scale, axes, retry, true);
     if (!prediction) return null;
-    const contacts = [];
-    let previous = null;
-    return (plane, corrected, fraction = 1) => {
-      const mapped = contactRow(input, plane);
+    const contacts = [], d = difference(prediction.seed,beta);
+    let previous = null, distance;
+    const predict = (plane, corrected, fraction = 1, active = input, estimate = 0) => {
+      const mapped = contactRow(active, plane);
       if (!mapped) return null;
       const {row, magnitude} = mapped;
       // Retain a tenth of the available gap. If nonlinear length correction
       // closed it, account for that drift on the next trial.
-      const loss = corrected ? Math.max(0,dot(row,difference(previous,corrected))) : 0;
+      const drift = corrected ? difference(previous,corrected) : null;
+      let loss = drift ? Math.max(0,dot(row,drift)) : 0;
+      // Only a freshly confirmed feature can supply an estimate. Limit it
+      // to an eighth of the current approach, and to zero on separation.
+      if (!drift && estimate > 0) {
+        const current = previous || prediction.seed;
+        let approach = 0;
+        for (let i = 0; i < row.length; i++) approach += row[i]*(beta[i]-current[i]);
+        loss = Math.min(estimate/magnitude,Math.max(0,approach)/8);
+      }
       // Two rotating parts can use up the slack during length correction.
       // Leave an extra tenth of the CCD tolerance on a joint trial.
-      const bound = ((input.clearance || 0)-0.9*plane.room)/magnitude + 1.1*loss;
+      const base = ((active.clearance || 0)-0.9*plane.room)/magnitude;
+      // A shortened prediction scales the displacement but not the gap
+      // lost in correction. Express positive clearance in step units.
+      const margin = value => value > 0 && active.members ? value/fraction : value;
+      const bound = margin(base + (active.members || estimate ? 1.35 : 1.1)*loss);
       const match = contacts.find(c => dot(c.row,row) > 1-1e-8);
+      if (active.members && drift) {
+        // The same length correction can close several gaps in a stack.
+        // Account for all of them together instead of waiting for one
+        // failed corrected sweep per layer.
+        for (const c of contacts) if (c!==match)
+          c.bound = Math.max(c.bound, margin(c.base+1.35*dot(c.row,drift)));
+      }
       if (match) {
         if (!(bound > match.bound)) return null;
         match.bound = bound;
       } else {
-        if (contacts.length >= 4) return null;
-        contacts.push({row, bound, response:prediction.responseToContact(row)});
+        if (contacts.length >= predict.limit) return null;
+        // Only the new row of the symmetric contact matrix is missing.
+        // All previous responses used the same tangent factor and seed.
+        const response = prediction.responseToContact(row);
+        const gram = contacts.map(c => dot(row,c.response));
+        gram.push(dot(row,response));
+        contacts.push({row, magnitude, base, bound, response, gram, motion:dot(row,d)});
+        predict.count = contacts.length;
       }
-      previous = projectContacts(prediction.seed, beta, contacts);
+      if (contacts.length > 1) distance ??= norm(d);
+      previous = projectContacts(prediction.seed, distance, contacts);
       if (previous && fraction<1) {
         for (let i = 0; i < previous.length; i++) previous[i] = beta[i]+fraction*(previous[i]-beta[i]);
       }
       return previous;
     };
+    // A normal needs one more solve on the tangent factor. At most 24
+    // master points can afford a wider active set for triangulated stacks.
+    // Keep either limit below the sign bit of the active-set mask.
+    predict.limit = input.system.n <= 3*24 ? 24 : 12;
+    predict.count = 0;
+    // Keep only the scalar gap lost to correction, in world units.
+    predict.correctionLoss = (corrected, cap) => {
+      const drift = difference(previous,corrected);
+      return contacts.map(c => Math.min(cap,Math.max(0,c.magnitude*dot(c.row,drift))));
+    };
+    return predict;
   }
 
   function* correctDrag(input, beta, delta, scale, accept, valid, axes = null, retry = false) {

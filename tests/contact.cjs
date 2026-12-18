@@ -875,3 +875,197 @@ test("touch drags can bring a flat drawing into contact and continue folding bot
   assert.ok(camera.points[tip(1)][2]<.12 && camera.points[tip(-1)][2]<.3);
   flat.forEach((p,i)=>{if(Math.abs(p[0])<=1)assert.deepEqual(camera.points[i],p);});
 });
+
+// Narrow flaps hinged to a fixed polygon overlap at its centre. The initial
+// elevations leave just over one CCD tolerance between successive flaps.
+function foldedFan({triangulate=false,elevations,strips=0,length=triangulate?1.15:1.29,half=.16}={}) {
+  elevations??=triangulate ? [17,14.25075,11.91383,9.94076,8.28288,6.89459]
+    : [19,13.99627,10.22723,7.43909];
+  const n=elevations.length;
+  const outline=[], creases=[], tips=[], angle=k=>k*2*Math.PI/n;
+  for(let k=0;k<n;k++) {
+    const c=Math.cos(angle(k)), s=Math.sin(angle(k));
+    const xy=(u,v)=>[u*c-v*s,u*s+v*c].map(x=>Math.round(x*1e11)/1e11);
+    const a=xy(1,-half), b=xy(1,half), p=xy(1+length,-half), q=xy(1+length,half);
+    tips.push(p);
+    outline.push(a,p,q,b,xy(1,Math.tan(Math.PI/n)));
+    creases.push([a,b]);
+    for(let i=1;i<=strips;i++) {
+      const u=1+.55*i/(strips+1);
+      creases.push([xy(u,-half),xy(u,half)]);
+    }
+    if(triangulate) creases.push([a,q]);
+  }
+  const m=C.build({outline,creases});
+  m.initialView=[0,.45];
+  m.masterVertex.forEach((v,i)=>{
+    const [x,y]=m.vertices[v];
+    const k=(n+Math.round(Math.atan2(y,x)/angle(1)))%n;
+    const a=angle(k), t=rad(elevations[k]), r=x*Math.cos(a)+y*Math.sin(a)-1;
+    const d=-r*(1+Math.cos(t));
+    m.initialBeta.set([d*Math.cos(a),d*Math.sin(a),r*Math.sin(t)],3*i);
+  });
+  return {m,tips:tips.map(([x,y])=>m.vertices.findIndex(([u,v])=>Math.hypot(x-u,y-v)<1e-8))};
+}
+
+test("pressing a middle layer moves only the layers below it, and only with contact on",()=>{
+  const app=studio(), {camera}=app, {m,tips}=foldedFan();
+  const tip=tips[1];
+  m.initialView=[-Math.PI/2,.45];
+  for(const enabled of [false,true]) {
+    app.activateModel(m);
+    if(enabled) app.toggle.click();
+    const before=camera.points, [x,y]=camera.projected[tip];
+    app.correctToward(tip+1,[x-1,y+4]);
+    const after=camera.points;
+    assert.ok(after[tip][2]<before[tip][2]-.005);
+    for(let i=0;i<before.length;i++) {
+      if(i===tip || i===tip+1) continue;
+      if(enabled && tips.slice(2).some(k=>i===k || i===k+1)) assert.ok(after[i][2]<before[i][2]-.001);
+      else assert.deepEqual(after[i],before[i]);
+    }
+    if(enabled) assert.equal(finish(new FoldContact(m,before).limit(before,after,false,true)).fraction,1);
+  }
+});
+
+test("a continuous push retests the stack, verifies each displayed step and detaches on reversal",()=>{
+  const app=studio(undefined,.001), {camera,canvas}=app, {m,tips}=foldedFan();
+  app.toggle.click();
+  app.activateModel(m);
+  const start=camera.points, [x,y]=camera.projected[tips[0]], reference=new FoldContact(m,start);
+  const guard=app.guard(), probe=guard.probe;
+  let probes=0;
+  guard.probe=function(...args) { probes++; return probe.apply(this,args); };
+  const move=(dx,dy)=>{
+    canvas.pointer("pointermove",x+dx,y+dy,7,"pen");
+    for(let j=0;j<24 && app.frames.size;j++) {
+      const before=camera.points;
+      app.tick();
+      assert.ok(S.edgeError(m,camera.points)<=1e-4);
+      assert.equal(finish(reference.limit(before,camera.points,false,true)).fraction,1);
+    }
+    assert.equal(app.frames.size,0);
+  };
+  canvas.pointer("pointerdown",x,y,7,"pen");
+  move(-1,4);
+  const first=camera.points;
+  move(-2,8);
+  assert.ok(probes>0);
+  assert.equal(app.hint(),"push");
+  const pressed=camera.points;
+  for(const k of tips) assert.ok(start[k][2]>first[k][2] && first[k][2]>pressed[k][2]);
+  move(1,-3);
+  assert.ok(camera.points[tips[0]][2]>pressed[tips[0]][2]+.01);
+  pressed.forEach((p,i)=>{if(i!==tips[0] && i!==tips[0]+1) assert.deepEqual(camera.points[i],p);});
+  canvas.pointer("pointerup",x+1,y-3,7,"pen");
+});
+
+for(const n of [6,8]) test(n+" triangulated layers transmit pressure through multiple contacts per hinge",()=>{
+  const app=contactStudio(), {camera}=app;
+  const {m,tips}=n===6 ? foldedFan({triangulate:true}) : foldedFan({triangulate:true,length:1.053,half:.09,
+    elevations:[9.5,8.8264804,8.1991627,7.6151581,7.0717019,6.5661609,6.0960365,5.6589651]});
+  app.activateModel(m);
+  const [x,y]=camera.projected[tips[0]], reference=new FoldContact(m,camera.points);
+  const predict=app.solver.slidePredictor, predictors=[];
+  app.solver.slidePredictor=(...args)=>{
+    const p=predict(...args);
+    predictors.push(p);
+    return p;
+  };
+  for(let j=1;j<=6;j++) {
+    const before=camera.points;
+    app.correctToward(tips[0]+1,n===6 ? [x-.6*j,y+2*j] : [x-.24*j,y+1.6*j]);
+    assert.equal(app.hint(),"push");
+    for(const k of tips) assert.ok(camera.points[k][2]<before[k][2]-.001);
+    assert.ok(S.edgeError(m,camera.points)<=1e-4);
+    assert.equal(finish(reference.limit(before,camera.points,false,true)).fraction,1);
+  }
+  assert.ok(predictors.some(p=>p.count>(n===6 ? 5 : 12)));
+});
+
+test("exhausting the normal budget leaves a dense stack safe and still allows separation",()=>{
+  const app=contactStudio(), {camera}=app;
+  const {m,tips}=foldedFan({triangulate:true,length:1.014/Math.cos(.065),half:.013/Math.tan(Math.PI/14),
+    elevations:[3.7242257,3.6278933,3.5340136,3.4425253,3.3533682,3.2664839,3.181815,
+      3.099306,3.0189023,2.9405508,2.8641998,2.7897986,2.717298,2.6466498]});
+  app.activateModel(m);
+  const before=camera.points, [x,y]=camera.projected[tips[0]], predict=app.solver.slidePredictor;
+  let trial;
+  app.solver.slidePredictor=(...args)=>trial=predict(...args);
+  app.correctToward(tips[0]+1,[x-.24,y+1.6]);
+  assert.equal(trial.count,trial.limit);
+  assert.equal(trial.limit,12);
+  assert.equal(app.hint(),"contact");
+  assert.equal(camera.points,before);
+  app.correctToward(tips[0]+1,[x+.24,y-1.6]);
+  assert.ok(camera.points[tips[0]][2]>before[tips[0]][2]+.001);
+  for(const k of tips.slice(1)) assert.deepEqual(camera.points[k],before[k]);
+});
+
+test("a thin strip reaching the turn limit shortens the whole stack and continues pushing",()=>{
+  const app=studio(undefined,.001), {camera,canvas}=app;
+  const {m,tips}=foldedFan({strips:96,elevations:[19,14.00065433,10.23483387,7.4489974]});
+  app.toggle.click();
+  app.activateModel(m);
+  const [x,y]=camera.projected[tips[0]], reference=new FoldContact(m,camera.points);
+  const guard=app.guard(), limit=guard.limit;
+  let turns=0;
+  guard.limit=function*(...args) {
+    const hit=yield* limit.apply(this,args);
+    if(!hit.contact && hit.fraction<1) turns++;
+    return hit;
+  };
+  canvas.pointer("pointerdown",x,y);
+  for(let i=1;i<=4;i++) {
+    const start=camera.points;
+    canvas.pointer("pointermove",x-i,y+3*i);
+    for(let j=0;j<24 && app.frames.size;j++) {
+      const before=camera.points;
+      app.tick();
+      assert.ok(S.edgeError(m,camera.points)<=1e-4);
+      assert.equal(finish(reference.limit(before,camera.points,false,true)).fraction,1);
+    }
+    assert.equal(app.frames.size,0);
+    for(const k of tips) assert.ok(camera.points[k][2]<start[k][2]);
+  }
+  assert.ok(turns>0);
+  canvas.pointer("pointerup",x-4,y+12);
+});
+
+test("a stack compressed against the fixed base stops safely and can be lifted away",()=>{
+  const app=contactStudio(), {camera}=app;
+  const {m,tips}=foldedFan({elevations:[.03576943,.02158704,.01131703,.00388012]});
+  app.activateModel(m);
+  const [x,y]=camera.projected[tips[0]], reference=new FoldContact(m,camera.points);
+  for(let i=1;i<=4;i++) {
+    const before=camera.points;
+    app.correctToward(tips[0]+1,[x-i,y+4*i]);
+    for(const k of tips) assert.ok(camera.points[k][2]>reference.epsilon);
+    assert.equal(finish(reference.limit(before,camera.points,false,true)).fraction,1);
+  }
+  assert.equal(app.hint(),"contact");
+  const pressed=camera.points;
+  app.correctToward(tips[0]+1,[x+1,y-4]);
+  assert.ok(camera.points[tips[0]][2]>pressed[tips[0]][2]+.01);
+  for(const k of tips.slice(1)) assert.deepEqual(camera.points[k],pressed[k]);
+});
+
+test("cancelling after the third layer joins discards the entire unfinished motion",()=>{
+  const app=contactStudio(), {camera,canvas}=app, {m,tips}=foldedFan();
+  app.activateModel(m);
+  const before=camera.points, [x,y]=camera.projected[tips[0]];
+  const correct=app.solver.correctDragSeed;
+  let joined=false;
+  app.solver.correctDragSeed=function*(input,...args) {
+    if(input.members?.length>=3) {joined=true;yield 0;}
+    return yield* correct(input,...args);
+  };
+  canvas.pointer("pointerdown",x,y);
+  canvas.pointer("pointermove",x-1,y+4);
+  for(let i=0;i<30 && !joined;i++) app.tick();
+  assert.ok(joined && app.frames.size);
+  canvas.pointer("pointercancel",x-1,y+4);
+  app.tick();
+  assert.equal(camera.points,before);
+  assert.equal(app.frames.size,0);
+});

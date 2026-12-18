@@ -200,7 +200,7 @@ function* dragSteps(node,target) {
         return total*input.motionWeight<=(1.85*step*length)**2;
       };
       if(solution.rejected || !usable(solution.beta,scale)) continue;
-      let candidate=solution.beta, sliding=false, pushed=null;
+      let candidate=solution.beta, sliding=false, pushed=null, chain=null;
       if(contact) {
         let step=scale;
         let limit=yield* contact.limit(camera.points,points);
@@ -226,7 +226,7 @@ function* dragSteps(node,target) {
         const jam=drag.jam;
         const repeated=jam?.pose===beta && dx*jam.u+dy*jam.v>=jam.distance &&
           Math.abs(dx*jam.v-dy*jam.u)<.65;
-        let pair=project && !repeated && limit.plane && limit.fraction<.25
+        const pair=project && !repeated && limit.plane && limit.fraction<.25
           ? FoldSolver.contactInput(input,limit.plane,contact.epsilon) : null;
         // After a joint rotation the two corrected panels can open a small
         // gap. Continue only on a fresh CCD hit with that same part.
@@ -236,41 +236,102 @@ function* dragSteps(node,target) {
           // On long folds even the unconstrained point can advance by
           // less than .01 pixel. Require a fraction of that useful motion.
           const minGain=Math.min(.01,.02*Math.max(0,stopError-cursorError()));
-          try {
-            let predict=FoldSolver.slidePredictor(pair,beta,delta,step,axes,retry>0);
-            let hit=limit, corrected=null, approx;
-            for(let pass=0;predict && pass<4 && hit.plane;pass++) {
-              // Backtrack the last two trials to reduce nonlinear drift.
-              const fraction=pass<2 ? 1 : .5**(pass-1);
-              const seed=predict(hit.plane,corrected,fraction);
-              if(!seed) break;
+          // New contact normals have a separate, bounded budget in the
+          // predictor. Spend the four original trials on nonlinear retries.
+          let trials=0;
+          const cached=drag.chain && limit.feature?.every((v,i)=>v===drag.chain.features[0][i])
+            ? drag.chain : null;
+          function* trySlide(first,expand,hints) {
+            const predict=FoldSolver.slidePredictor(first,beta,delta,step,axes,retry>0);
+            if(!predict) return;
+            let group=first, hit=limit, links, path, corrected, approx;
+            let turnCap=1, turns=0, seed, fraction;
+            let hintIndex=1, estimate=hints?.loss?.[0];
+            while(trials<4) {
+              if(!hit.plane) {
+                // A narrow panel can turn too far only after a neighbour
+                // joins the step. Shorten and recheck the entire group.
+                if(hit.contact || !seed || ++turns>3) return;
+                const cut=Math.min(.8*hit.fraction,turns===1 ? .5 : .35);
+                turnCap*=cut;
+                fraction*=cut;
+                for(let i=0;i<seed.length;i++) seed[i]=beta[i]+cut*(seed[i]-beta[i]);
+              } else {
+                if(expand && hit!==limit) {
+                  const joined=FoldSolver.contactInput(group,hit.plane,contact.epsilon);
+                  if(joined!==group) {
+                    group=joined;
+                    (links??=[]).push({group,plane:hit.plane});
+                  }
+                }
+                const count=predict.count;
+                fraction=turnCap*(trials<2 ? 1 : .5**(trials-1));
+                seed=predict(hit.plane,corrected,fraction,group,estimate);
+                estimate=0;
+                if(!seed) {
+                  // Do not repeat a saturated solve without the cached hints.
+                  if(count>=predict.limit) trials=4;
+                  return;
+                }
+                if(count && predict.count>count) (path??=[limit.feature]).push(hit.feature);
+                else trials++;
+              }
               yield 0;
-              // In dense stacks, find another blocker on the cheap linear
-              // prediction before spending Newton iterations on that step.
-              // A clear prediction never replaces the corrected sweep.
-              if(contact.longScan) {
-                approx=FoldSolver.coordinates(model,seed,approx);
-                const check=yield* contact.limit(camera.points,approx,true,!!pair.other);
+              // A sustained push often follows the same features. Recheck
+              // them on the cheap linear seed before another full solve.
+              const hint=hints?.features[hintIndex];
+              // A compact stack can have thousands of candidate pairs.
+              // Find its earliest hit rather than spending the contact
+              // budget on later obstacles in arbitrary traversal order.
+              const scan=contact.longScan && !(group.other && model.faces.length<=32);
+              if(hint || scan) approx=FoldSolver.coordinates(model,seed,approx);
+              if(hint) {
+                const check=contact.probe(camera.points,approx,hint);
+                // Thin folds can open a subpixel gap during correction.
+                if(check?.plane && (check.plane.room<=contact.epsilon ||
+                    (!group.system.exact && check.fraction<.05 && check.plane.room*camera.scale<.1))) {
+                  estimate=hints.loss?.[hintIndex];
+                  hintIndex++;
+                  hit=check;corrected=null;continue;
+                }
+                hints=null;
+              }
+              if(scan) {
+                const check=yield* contact.limit(camera.points,approx,true,!!group.other);
                 if(check.plane) {hit=check;corrected=null;continue;}
               }
-              const next=yield* FoldSolver.correctDragSeed(pair,seed,accept,valid,true);
-              if(!usable(next.beta,step*fraction) || cursorError()>=stopError-(pair.other?minGain:.01)) break;
-              const pushing=FoldSolver.transmitsPressure(pair,limit.plane,camera.points,points,contact.epsilon);
-              if(pair.other && !pushing) {
-                // A mobile part can still be rigid in the normal direction.
-                // Preserve tangential sliding within the same four-trial budget.
-                pair=input;hit=limit;corrected=null;
-                predict=FoldSolver.slidePredictor(input,beta,delta,step,axes,retry>0);
-                continue;
-              }
-              hit=yield* contact.limit(camera.points,points,contact.longScan,pushing);
+              const next=yield* FoldSolver.correctDragSeed(group,seed,accept,valid,true);
+              if(!usable(next.beta,step*fraction) || cursorError()>=stopError-(group.other?minGain:.01)) return;
+              const pushes=(part,plane)=>FoldSolver.transmitsPressure(part,plane,camera.points,points,contact.epsilon);
+              const pushing=pushes(first,limit.plane);
+              // Every new part must yield to actual pressure after correction.
+              // If one cannot, retry sliding with the earlier pair or the
+              // picked part alone. Neither retry can recruit the rigid part.
+              if(first.other && !pushing) return input;
+              if(links?.some(link=>!pushes(link.group,link.plane))) return first;
+              hit=yield* contact.limit(camera.points,points,scan,pushing || !!links);
               if(hit.fraction===1) {
                 candidate=next.beta;limit=hit;sliding=true;
-                if(pushing) pushed=pair.other || pair.system;
-                break;
+                if(pushing || links) {
+                  pushed=first.other || first.system;
+                  if(path) {
+                    // Only long, flexible stacks need an estimate of the
+                    // next correction. Keep it below a fraction of a pixel.
+                    const loss=group.members && !group.system.exact
+                      ? predict.correctionLoss(next.beta,.3/camera.scale) : null;
+                    chain={features:path,loss};
+                  }
+                }
+                return;
               }
               corrected=next.beta;
             }
+          }
+          try {
+            let fallback=yield* trySlide(pair,true,cached);
+            // A bad hint must not prevent an otherwise possible slide.
+            if(!sliding && !fallback && cached && trials<4) fallback=yield* trySlide(pair,true);
+            if(fallback && trials<4) yield* trySlide(fallback,false);
           } catch {
             // A failed slide can still use the original checked approach below.
           }
@@ -291,7 +352,7 @@ function* dragSteps(node,target) {
       }
       beta=candidate;
       camera.points=points;
-      drag.pushed=pushed;
+      drag.pushed=pushed;drag.chain=chain;
       if(sliding) showHint(pushed?"push":"slide");
       else if(!touching && (hintKind==="contact" || hintKind==="slide" || hintKind==="push")) showHint(gesture?"drag":"keys",node);
       camera.draw();

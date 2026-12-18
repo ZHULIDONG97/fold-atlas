@@ -549,9 +549,9 @@ const FoldContact = (() => {
     // Linearize the first blocking feature pair at the safe side of the
     // swept interval. The barycentric weights describe BOTH contact points.
     // Only the predictor uses this plane. CCD still checks the corrected path.
-    impact(fraction) {
-      const result={fraction,contact:true};
-      const {lastHit,start,velocity,mid,frame}=this, [ee,a,b,c,d]=lastHit;
+    impact(fraction,feature=this.lastHit,frame=this.frame) {
+      const result={fraction,contact:true,feature};
+      const {start,velocity,mid}=this, [ee,a,b,c,d]=feature;
       const ids=[a,b,c,d], weights=floats(4), n=floats(3);
       for (const i of ids) at(mid,start,velocity,i,fraction);
       const length=axis(mid,ee,a,b,c,d,n,weights);
@@ -565,6 +565,25 @@ const FoldContact = (() => {
       const room=Math.max(0,length-fraction*speed-this.epsilon);
       result.plane={vertices:ids.map(i=>i/3),weights,normal,room};
       return result;
+    }
+
+    // Retest a single feature from the last displayed step on the new
+    // prediction. This uses scratch coordinates in world space. Never
+    // reuse the old plane or let a probe certify a collision-free motion.
+    probe(from,to,feature) {
+      const {start,velocity}=this;
+      for (let j=1;j<=4;j++) {
+        const k=feature[j], a=from[k/3], b=to[k/3];
+        for (let t=0;t<3;t++) {
+          start[k+t]=a[t];
+          velocity[k+t]=b[t]-a[t];
+        }
+      }
+      this.coupled=true;
+      this.endNormal ??= floats(3);
+      this.remaining=512;
+      const fraction=firstHit(this,...feature,0,1,impactDepth);
+      return fraction<.25 ? this.impact(fraction,feature,null) : null;
     }
 
     // For a slide trial, any obstruction rejects the entire step. In this
