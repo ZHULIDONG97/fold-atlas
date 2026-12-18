@@ -11,6 +11,7 @@ const draftWords={
     outside:"请将整条折痕画在纸张内。",short:"请将两个端点分开。",
     onEdge:"这条线沿着纸边，请将折痕画在纸内。",duplicate:"这条折痕已经画过了。",
     openCrease:"还有折痕没有分出面板。请将悬空端点连到纸边或其他折痕，并将内部图形接入纸张边界。",
+    overlap:"面板在初始位置相交或重叠，请检查折痕和轮廓。",
     invalid:"无法识别这张折痕图，请检查轮廓和交点。",single:"整张纸是一个固定面板 · 编辑折痕图可添加折痕"},
   en:{tools:"Drawing tools",paper:"Paper outline",folds:"Creases",square:"Use square paper",close:"Close outline",undo:"Undo",new:"New",
     drawOwn:"Draw your own",repeatPoint:"This corner is already in the outline. Select the first point to close it.",
@@ -23,6 +24,7 @@ const draftWords={
     outside:"Keep the whole crease inside the paper.",short:"Choose two distinct endpoints.",
     onEdge:"This line follows the paper edge. Draw a crease inside the sheet.",duplicate:"This crease is already drawn.",
     openCrease:"Some creases do not divide the sheet. Join loose ends to an edge or another crease and connect interior patterns to the boundary.",
+    overlap:"Panels intersect or overlap in the initial pose. Check the creases and outline.",
     invalid:"Could not build this pattern. Check its outline and intersections.",single:"The whole sheet is fixed · Edit the pattern to add creases"}
 };
 
