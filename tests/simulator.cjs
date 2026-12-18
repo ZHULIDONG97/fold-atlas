@@ -85,3 +85,51 @@ test("small squared-length residual alone cannot publish a distorted short edge"
   do { step = steps.next(); } while (!step.done);
   assert.ok(error(step.value.beta) <= 1e-4);
 });
+
+test("dragging either corner moves only its tray flap, including after switching flaps", () => {
+  const model = S.toMasters(models.tray), rows = S.constraints(model, null);
+  let beta = model.initialBeta.slice();
+  for (const node of [5,7,9,11,6,8,10,12]) {
+    const before = S.coordinates(model, beta);
+    const {weights, system} = S.dragInput(model, rows, node, 2.25);
+    assert.equal(weights[node-1], 1);
+    assert.equal(weights.filter(Boolean).length, 1);
+    const seed = S.predict(model, beta, weights.map(w => [0,0,0.08*w]));
+    const error = b => S.edgeError(model, S.coordinates(model, b));
+    const steps = S.correctSteps(seed, system, 1e-8, false, b => error(b) <= 5e-5, b => error(b) <= 1e-4);
+    let step;
+    do { step = steps.next(); } while (!step.done);
+    beta = step.value.beta;
+    const after = S.coordinates(model, beta);
+    assert.ok(error(beta) <= 1e-4);
+    const flap = model.faces.find(face => face.includes(node));
+    after.forEach((point, i) => {
+      if (i >= 4 && flap.includes(i+1)) assert.ok(Math.abs(point[2]-before[i][2]) > 1e-4);
+      else assert.deepEqual(point, before[i], "P"+(i+1)+" drifted when dragging P"+node);
+    });
+  }
+});
+
+test("a fixed panel separates a folded strip and a projected user drawing", () => {
+  const strip = S.toMasters(models.accordion), stripRows = S.constraints(strip, null);
+  const system = node => S.dragInput(strip, stripRows, node, 10).system;
+  assert.equal(system(1), system(6));
+  assert.notEqual(system(1), system(16));
+
+  // The widest panel fixes the middle. Use a radius covering both sides.
+  const creases = [];
+  for (const sign of [-1,1]) for (let i = 0; i < 12; i++) {
+    const x = sign*(1+i/6);
+    creases.push([[x,-1],[x,1]]);
+    if (i%2) creases.push([[x,-1],[sign*(1+(i+1)/6),1]]);
+  }
+  const model = C.build({outline: [[-3,-1],[3,-1],[3,1],[-3,1]], creases});
+  const rows = S.constraints(model, null);
+  const node = model.vertices.findIndex(([x]) => x === -3)+1;
+  const {weights, brush} = S.dragInput(model, rows, node, 10);
+  assert.ok(brush && weights.filter(Boolean).length > 1);
+  model.vertices.forEach(([x], i) => { if (x >= 1) assert.equal(weights[i], 0); });
+  model.masterVertex.forEach((v, i) => { if (model.vertices[v][0] >= 1) assert.equal(brush[i], 0); });
+  const checker = models.checker, full = S.constraints(checker, null);
+  assert.equal(S.dragInput(checker, full, 1, 1).system, full);
+});

@@ -116,18 +116,9 @@ function* dragSteps(node,target) {
   const delta=camera.worldDisplacement(dx,dy);
   const leverage=FoldSolver.leverage(model,node);
   if(leverage<1e-12) return false;
-  // Reference geometry and node stay fixed for this gesture. Cache the
-  // ordinary brush too, including when a projected solve falls back to it.
+  // Reuse both the prediction and the active constraint set for this gesture.
   const drag=gesture?.node===node ? gesture : {};
-  if(!drag.weights) {
-    const c=model.vertices[node-1];
-    drag.weights=model.vertices.map(p=>{
-      const w=Math.exp(-((Math.hypot(p[0]-c[0],p[1]-c[1],p[2]-c[2])/dragRadius)**2));
-      return w>1e-3 ? w : 0;
-    });
-    if(rows.projectDrag) drag.brush=FoldSolver.projectBrush(model,node,drag.weights);
-  }
-  const {brush,weights}=drag;
+  const {system,weights,brush}=drag.input ??= FoldSolver.dragInput(model,rows,node,dragRadius);
   const increment=brush ? null : weights.map(w=>w ? delta.map(v=>v*w) : [0,0,0]);
   // The projected brush already has unit response at the picked vertex.
   let scale=Math.min(1,(model.dragStep||.14)/Math.hypot(...delta))/(brush ? 1 : leverage);
@@ -147,7 +138,7 @@ function* dragSteps(node,target) {
         return error;
       };
       const accept=b=>edgeError(b)<=5e-5, valid=b=>edgeError(b)<=1e-4;
-      const solution=yield* FoldSolver.correctSteps(seed,rows,1e-8,false,accept,valid);
+      const solution=yield* FoldSolver.correctSteps(seed,system,1e-8,false,accept,valid);
       if(!valid(solution.beta)) continue;
       beta=solution.beta;
       camera.points=points;

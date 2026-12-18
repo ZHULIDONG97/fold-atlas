@@ -97,9 +97,67 @@ const FoldSolver = (() => {
     // no projection, regardless of how many vertices the user drew.
     const exact = model.exactHessian ?? n <= 60;
     const coupled = !exact && !model.dof && basis.some(row => row.index.length > 1);
-    return {sparse: true, count, u, p, n, scale, factor: model.factorPattern, exact,
+    const rows = {sparse: true, count, u, p, n, scale, factor: model.factorPattern, exact,
       muFloor: model.muFloor ?? (model.dof || !exact ? 0 : 0.05),
       projectDrag: model.projectDrag ?? coupled};
+    if (rows.factor.disconnected) rows.parts = dragParts(model, rows);
+    return rows;
+  }
+
+  // A pinned vertex has no master coordinates, so it cannot transmit a
+  // displacement between panels. Group the remaining vertices through their
+  // shared masters and constraints, never through spatial proximity.
+  function dragParts(model, rows) {
+    const basis = masterRows(model);
+    const parent = Int32Array.from({length: model.free}, (_, i) => i);
+    function root(i) {
+      while (parent[i] !== i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+      }
+      return i;
+    }
+    function join(a, b) {
+      if (a !== undefined && b !== undefined) parent[root(a)] = root(b);
+    }
+    for (const {index} of basis) for (let i = 1; i < index.length; i++) join(index[0], index[i]);
+    const link = ([a,b]) => join(basis[a-1].index[0], basis[b-1].index[0]);
+    model.edges.forEach(link);
+    if (model.pairs) model.pairs.forEach(link);
+
+    const groups = new Map();
+    const parts = basis.map(({index}) => {
+      if (!index.length) return null;
+      const id = root(index[0]);
+      if (!groups.has(id)) groups.set(id, {...rows, indices: [], count: 0, scale: 1});
+      return groups.get(id);
+    });
+    if (groups.size < 2) return null;
+    // A previous drag may have left a small residual on a different part.
+    // Keep it completely out of this solve so that part stays bit-for-bit still.
+    const {p} = rows;
+    (model.pairs || model.edges).forEach(([a,b], e) => {
+      const part = parts[a-1] || parts[b-1];
+      if (!part) return;
+      part.indices.push(e);
+      part.count++;
+      part.scale = Math.max(part.scale, p[3*e]**2 + p[3*e+1]**2 + p[3*e+2]**2);
+    });
+    return parts;
+  }
+
+  function dragInput(model, rows, node, radius) {
+    const part = rows.parts?.[node-1], c = model.vertices[node-1];
+    // Small independent mechanisms use the original single-point input.
+    // Large ones retain the smooth brush inside the selected part only.
+    const weights = model.vertices.map((p, i) => {
+      if (i === node-1) return 1;
+      if (part && (part.exact || rows.parts[i] !== part)) return 0;
+      const w = Math.exp(-((Math.hypot(p[0]-c[0],p[1]-c[1],p[2]-c[2])/radius)**2));
+      return w > 1e-3 ? w : 0;
+    });
+    const brush = rows.projectDrag ? projectBrush(model, node, weights) : null;
+    return {system: part || rows, weights, brush};
   }
 
   function coordinates(model, beta, output) {
@@ -386,17 +444,20 @@ const FoldSolver = (() => {
         edgeSlots[t++] = 6*start[i];
       }
     }
-    return {order, start, rowIndex, edgeSlots, slotStart, rowStart, rowSlot, rowEnd, size};
+    // The last master of each connected component has no remaining neighbours.
+    const disconnected = columns.some((column, j) => j < free-1 && !column.length);
+    return {order, start, rowIndex, edgeSlots, slotStart, rowStart, rowSlot, rowEnd, size, disconnected};
   }
 
 
   const sparse = {
     evaluate(rows, beta, start, lambda, derivatives) {
-      const {count, u, p, n, exact} = rows, s = rows.factor, slots = s.edgeSlots;
+      const {count, u, p, n, exact, indices} = rows, s = rows.factor, slots = s.edgeSlots;
       const gradient = derivatives ? vector(n) : null;
       const hessian = derivatives ? (s.hessian ??= vector(6*s.size)).fill(0) : null;
       let squares = 0;
-      for (let e = 0; e < count; e++) {
+      for (let i = 0; i < count; i++) {
+        const e = indices ? indices[i] : i;
         const first = u.start[e], last = u.start[e+1];
         const a = p[3*e], b = p[3*e+1], c = p[3*e+2];
         let dx = a, dy = b, dz = c;
@@ -631,5 +692,5 @@ const FoldSolver = (() => {
   function supportNodes(model) {
     return model.fixedFace == null ? [model.fixedNode] : model.faces[model.fixedFace-1];
   }
-  return {constraints, toMasters, coordinates, predict, projectBrush, leverage, edgeError, residualNorm, correct, correctSteps, supportNodes};
+  return {constraints, toMasters, coordinates, predict, dragInput, projectBrush, leverage, edgeError, residualNorm, correct, correctSteps, supportNodes};
 })();
