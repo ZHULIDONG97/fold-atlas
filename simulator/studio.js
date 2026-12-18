@@ -109,12 +109,22 @@ function* dragSteps(node,target) {
   const distance=Math.hypot(dx,dy);
   if(distance<.65) return false;
   const delta=camera.worldDisplacement(dx,dy);
-  // Cache the single-point prediction and active constraints for this gesture.
+  // Cache only within this gesture. Both touch and pointer drags keep the
+  // view orientation fixed until the gesture ends.
   const drag=gesture?.node===node ? gesture : {};
   const input=drag.input ??= FoldSolver.dragInput(model,rows,node);
   if(!input.direction) return false;
-  let scale=Math.min(1,(model.dragStep||.14)/Math.hypot(...delta));
-  for(let retry=0;retry<3;retry++,scale*=.35) {
+  const axes=drag.axes ??= [
+    camera.worldDisplacement(camera.scale,0),camera.worldDisplacement(0,camera.scale)
+  ];
+  const length=Math.hypot(...delta), cap=Math.min(1,(model.dragStep||.14)/length);
+  const stepFactor=drag.stepFactor ?? 1;
+  // Backtrack the prediction near singular poses before trying the three
+  // original point steps. Neither path can publish an unchecked result.
+  const tangentAttempts=4, attempts=tangentAttempts+3;
+  for(let retry=0;retry<attempts;retry++) {
+    const project=retry<tangentAttempts;
+    const scale=cap*stepFactor*(project ? .1**retry : .35**(retry-tangentAttempts));
     try {
       // Check each candidate once, in a buffer separate from the visible mesh.
       // A small normalized residual can still fail the absolute length test.
@@ -128,8 +138,29 @@ function* dragSteps(node,target) {
         return error;
       };
       const accept=b=>edgeError(b)<=5e-5, valid=b=>edgeError(b)<=1e-4;
-      const solution=yield* FoldSolver.correctDrag(input,beta,delta,scale,accept,valid);
-      if(!valid(solution.beta)) continue;
+      const solution=yield* FoldSolver.correctDrag(input,beta,delta,scale,accept,valid,
+        project ? axes : null, retry>0);
+      if(solution.rejected || !valid(solution.beta)) continue;
+      // Reject corrections that move away from the cursor or jump to a
+      // distant configuration, even if their length residual is small.
+      const p0=camera.points[node-1], p1=points[node-1];
+      const shift=axis=>camera.scale*((p1[0]-p0[0])*axis[0]+(p1[1]-p0[1])*axis[1]+(p1[2]-p0[2])*axis[2]);
+      if(Math.hypot(dx-shift(axes[0]),dy-shift(axes[1]))>distance+.025) continue;
+      if(project) {
+        let total=0;
+        for(let i=0;i<points.length;i++) {
+          const a=points[i],b=camera.points[i];
+          total+=(a[0]-b[0])**2+(a[1]-b[1])**2+(a[2]-b[2])**2;
+        }
+        // Bound the same weighted vertex motion that the predictor penalizes.
+        if(total*input.motionWeight>(1.85*scale*length)**2) continue;
+      }
+      // On a long drag, aim for about eight Gauss-Newton iterations by
+      // adjusting the next prediction only. Recover the full step gradually.
+      if(!input.system.exact) {
+        const adjustment=Math.min(1.5,8/solution.iterations);
+        drag.stepFactor=Math.max(.25,Math.min(1,stepFactor*adjustment));
+      }
       beta=solution.beta;
       camera.points=points;
       camera.draw();
@@ -138,7 +169,7 @@ function* dragSteps(node,target) {
       return remaining>.65 && distance-remaining>.035;
     } catch(error) {
       // Retry with a smaller physical increment before keeping the last accepted configuration.
-      if(retry===2) console.debug("LM drag step",error.message);
+      if(retry===attempts-1) console.debug("LM drag step",error.message);
     }
   }
   showHint("blocked");

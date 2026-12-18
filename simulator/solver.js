@@ -80,6 +80,7 @@ const FoldSolver = (() => {
   function sparseConstraints(model) {
     const basis = masterRows(model), list = model.pairs || model.edges, count = list.length;
     const start = new Int32Array(count+1), index = [], coef = [], p = vector(3*count);
+    const incident = vector(basis.length);
     list.forEach(([i, j], e) => {
       const merged = new Map();
       const add = (row, sign) => row.index.forEach((m, t) => merged.set(m, (merged.get(m) || 0) + sign*row.coef[t]));
@@ -87,6 +88,9 @@ const FoldSolver = (() => {
       for (const [m, c] of merged) if (Math.abs(c) > 1e-14) {index.push(m); coef.push(c);}
       start[e+1] = index.length;
       for (let k = 0; k < 3; k++) p[3*e+k] = model.vertices[i-1][k] - model.vertices[j-1][k];
+      const length2 = p[3*e]**2 + p[3*e+1]**2 + p[3*e+2]**2;
+      incident[i-1] += length2;
+      incident[j-1] += length2;
     });
     const n = 3*model.free, u = {start, index: Int32Array.from(index), coef: Float64Array.from(coef)};
     let scale = 1;
@@ -96,10 +100,16 @@ const FoldSolver = (() => {
     // original LM stopping criteria, even when only one part is active.
     const exact = model.exactHessian ?? n <= 60;
     const modal = !!model.dense && exact;
-    const rows = {sparse: true, count, u, p, n, scale, factor: model.factorPattern, exact,
+    const rows = {sparse: true, count, u, p, n, scale, factor: model.factorPattern, exact, vertexScale: 1e-4,
       muFloor: model.muFloor ?? (model.dof || !exact ? 0 : 0.05),
       modal, residualLimit: modal ? 1e-8*Math.sqrt(count)*scale : null};
     if (rows.factor.disconnected) rows.parts = dragParts(model, rows);
+    // For each moving part, ||Jd||² <= 8 max_i Σ_{e incident to i} |e|² ||Bd||².
+    // This scale is independent of the choice of master coordinates.
+    for (let i = 0; i < incident.length; i++) {
+      const part = rows.parts ? rows.parts[i] : rows;
+      if (part) part.vertexScale = Math.max(part.vertexScale, 8*incident[i]);
+    }
     return rows;
   }
 
@@ -173,15 +183,15 @@ const FoldSolver = (() => {
     return true;
   }
 
-  // Only the picked vertex receives a displacement. Project eᵢ onto the
-  // affine subspace via Gx = Bᵀeᵢ, then normalize at i. No other vertex
-  // is targeted, regardless of how close it is to the picked point.
+  // Both predictors target only this vertex. Keep its affine point response
+  // Gx = Bᵀeᵢ, normalized at i, for retries without a tangent solve.
   function dragInput(model, rows, node) {
     const system = rows.parts?.[node-1] || rows;
-    const {index, coef} = masterRows(model)[node-1], f = rows.factor;
+    const picked = masterRows(model)[node-1], {index, coef} = picked, f = rows.factor;
     if (!index.length) return {system, direction: null};
     const direction = vector(model.free);
     for (let t = 0; t < index.length; t++) direction[index[t]] = coef[t];
+    let motionWeight = 1;
     if (f.metric) {
       if (!forwardMetric(f, direction, 1)) return {system, direction: null};
       const {order, start, rowIndex, lower} = f;
@@ -193,23 +203,83 @@ const FoldSolver = (() => {
       let gain = 0;
       for (let t = 0; t < index.length; t++) gain += coef[t]*direction[index[t]];
       if (!(gain > 1e-12)) return {system, direction: null};
+      // On a strongly coupled sheet even a unit point response costs 1/gain
+      // in squared vertex motion. Ease the penalty for those points so they
+      // can track the cursor, with a floor to bound the amplification.
+      motionWeight = Math.min(1, Math.max(0.2, 4*gain));
       for (let i = 0; i < direction.length; i++) direction[i] /= gain;
     }
-    return {system, direction};
+    return {system, direction, picked, motionWeight};
   }
 
-  function correctDrag({system, direction}, beta, delta, scale, accept, valid) {
-    const seed = beta.slice();
-    for (let j = 0; j < direction.length; j++) {
-      const step = scale*direction[j];
-      seed[3*j] += step*delta[0];
-      seed[3*j+1] += step*delta[1];
-      seed[3*j+2] += step*delta[2];
+  // C reads the picked point in the view plane, G = BᵀB measures motion of
+  // all vertices and J differentiates the squared lengths in the active part.
+  // Solve for just the two columns Y = τ (JᵀJ + τG)⁻¹ Cᵀ, then use
+  // Y (CY + ηI)⁻¹ δ as the damped tangent prediction. Depth stays free.
+  function tangentSeed(input, beta, delta, scale, axes, eta) {
+    const {system, picked} = input, {factor, n} = system;
+    let l, tau;
+    const reuse = input.pose === beta && input.version === factor.version;
+    input.pose = null; // A rejected prediction must retry with the current Jacobian.
+    if (reuse) {
+      // The last accepted Gauss-Newton step linearized very near this pose.
+      // Only reuse its factor in this gesture, before any other factorization.
+      l = factor.numeric;
+      tau = input.shift;
+    } else {
+      // A full Newton correction also has residual-curvature terms. Exclude
+      // those from the predictor even when the correction needs them.
+      const {hessian} = sparse.evaluate(system, beta, beta, 0, true, false);
+      tau = 1e-6*system.vertexScale;
+      l = sparse.cholesky(hessian, tau, n, system);
+      if (!l) return null;
+    }
+    const rhs = vector(n), {index, coef} = picked;
+    function response(axis) {
+      // sparse.solve takes a gradient and solves with its negative.
+      for (let j = 0; j < index.length; j++) for (let k = 0; k < 3; k++)
+        rhs[3*index[j]+k] = -tau*coef[j]*axis[k];
+      return sparse.solve(l, rhs, system);
+    }
+    function component(v, axis) {
+      let value = 0;
+      for (let j = 0; j < index.length; j++) for (let k = 0; k < 3; k++)
+        value += coef[j]*v[3*index[j]+k]*axis[k];
+      return value;
+    }
+    const [u,v] = axes, x = response(u), y = response(v);
+    const a = component(x,u)+eta, b = component(x,v), c = component(y,v)+eta;
+    const det = a*c-b*b;
+    if (!(det > 0) || !Number.isFinite(det)) return null;
+    const du = dot(delta,u), dv = dot(delta,v);
+    const alpha = scale*(du*c-dv*b)/det, gamma = scale*(dv*a-du*b)/det;
+    const seed = vector(n);
+    for (let i = 0; i < n; i++) seed[i] = beta[i]+alpha*x[i]+gamma*y[i];
+    return seed;
+  }
+
+  function* correctDrag(input, beta, delta, scale, accept, valid, axes = null, retry = false) {
+    const {system, direction} = input;
+    let seed;
+    if (axes) {
+      seed = tangentSeed(input, beta, delta, scale, axes, retry ? 0.35 : 0.125*input.motionWeight);
+      if (!seed) return {rejected:true, iterations:0, trace:[]};
+      // Let the UI yield or cancel after a costly factorization.
+      if (!system.exact) yield 0;
+    } else {
+      seed = beta.slice();
+      for (let j = 0; j < direction.length; j++) {
+        const step = scale*direction[j];
+        seed[3*j] += step*delta[0];
+        seed[3*j+1] += step*delta[1];
+        seed[3*j+2] += step*delta[2];
+      }
     }
     // Retain the modal examples' regularization and stopping tests. Drawings
     // and large sheets keep the earlier exit once edges are accurate enough.
     const lambda = system.modal ? 1e-6 : 1e-8;
-    return correctSteps(seed, system, lambda, false, system.modal ? null : accept, valid);
+    const gnDrag = axes && !system.exact ? input : null;
+    return yield* correctSteps(seed, system, lambda, false, system.modal ? null : accept, valid, gnDrag);
   }
 
   function coordinates(model, beta, output) {
@@ -433,7 +503,7 @@ const FoldSolver = (() => {
     }
     // The last master of each connected component has no remaining neighbours.
     const disconnected = columns.some((column, j) => j < free-1 && !column.length);
-    return {order, start, rowIndex, edgeSlots, slotStart, rowStart, rowSlot, rowEnd, size, disconnected, metric, extra};
+    return {order, start, rowIndex, edgeSlots, slotStart, rowStart, rowSlot, rowEnd, size, disconnected, metric, extra, version: 0};
   }
 
 
@@ -463,8 +533,8 @@ const FoldSolver = (() => {
   }
 
   const sparse = {
-    evaluate(rows, beta, start, lambda, derivatives) {
-      const {count, u, p, n, exact, indices} = rows, s = rows.factor, slots = s.edgeSlots;
+    evaluate(rows, beta, start, lambda, derivatives, exact = rows.exact) {
+      const {count, u, p, n, indices} = rows, s = rows.factor, slots = s.edgeSlots;
       const gradient = derivatives ? vector(n) : null;
       const hessian = derivatives ? (s.hessian ??= vector(6*s.size)).fill(0) : null;
       let squares = 0;
@@ -521,6 +591,8 @@ const FoldSolver = (() => {
     // H blocks store just xx, xy, xz, yy, yz, zz. Factor blocks are general
     // 3x3 matrices in row-major order, with lower triangular diagonals.
     cholesky(matrix, damping, n, rows) {
+      // Even an unsuccessful factorization can overwrite the shared buffer.
+      rows.factor.version++;
       const {order, start, rowIndex, rowStart, rowSlot, rowEnd, size, metric} = rows.factor;
       const l = rows.factor.numeric ??= vector(9*size);
       const work = rows.factor.work ??= vector(3*n);
@@ -639,7 +711,7 @@ const FoldSolver = (() => {
 
   // accept allows an early exit. valid guards normal convergence when the
   // caller also requires an absolute error bound, e.g. on very short edges.
-  function* correctSteps(start, rows, lambda = 1e-6, captureStates = false, accept = null, valid = null) {
+  function* correctSteps(start, rows, lambda = 1e-6, captureStates = false, accept = null, valid = null, gnDrag = null) {
     const {evaluate, cholesky, rowScale} = rows.sparse ? sparse : dense;
     const n = start.length, trace = [], states = [];
     const count = rows.sparse ? rows.count : rows.length;
@@ -659,7 +731,9 @@ const FoldSolver = (() => {
       if (!Number.isFinite(f) || !Number.isFinite(gradientNorm)) throw Error('计算出现非有限数值，请减小扰动。');
       trace.push(residual);
       if (mu === undefined) {
-        const hScale = rowScale(hessian, rows, n);
+        // For a projected Gauss-Newton drag, scale damping in the same
+        // vertex metric as the prediction, independent of the master basis.
+        const hScale = gnDrag ? rows.vertexScale : rowScale(hessian, rows, n);
         // The initial damping is allowed to decrease after a successful trial.
         mu = Math.max(rows.sparse ? (rows.muFloor || 0) : 0.05, 1e-6*hScale);
         muMin = Number.EPSILON*hScale;
@@ -695,6 +769,11 @@ const FoldSolver = (() => {
           const rho = predicted > 0 ? reduction/predicted : -Infinity;
           if (rho > 1e-4 && reduction > 0) {
             beta = trial;
+            if (gnDrag) {
+              gnDrag.pose = beta;
+              gnDrag.shift = mu+lambda;
+              gnDrag.version = rows.factor.version;
+            }
             mu = Math.max(mu*Math.max(1/3, 1-(2*rho-1)**3), muMin);
             // Let the interactive path publish before the next frame and Hessian assembly.
             if (accept && !captureStates && iter < 300) {

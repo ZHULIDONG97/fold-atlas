@@ -82,7 +82,7 @@ test("only the picked vertex drives each built-in model and drawn mesh", () => {
   }
 });
 
-test("sparse drag corrections agree with single-point drags in the original modal basis", () => {
+test("point fallback agrees with single-point drags in the original modal basis", () => {
   const delta = [0.008,-0.014,0.037];
   for (const [name, source] of Object.entries(models)) {
     if (!source.basis) continue;
@@ -107,6 +107,46 @@ test("sparse drag corrections agree with single-point drags in the original moda
   }
 });
 
+const xz = [[1,0,0], [0,0,1]];
+
+test("a drawn hinge uses the current length Jacobian, without Newton curvature in the prediction", () => {
+  const model = C.build(grid(1, () => true, 1)), rows = S.constraints(model, null);
+  const input = S.dragInput(model, rows, 4), delta = [0.018,0,0.03], eta = 0.125;
+  assert.ok(rows.exact);
+  for (const beta of [model.initialBeta, Float64Array.of(0.003,-0.005,0.04)]) {
+    // Stop at the seed. The only free vertex has G = I. Independently check
+    // (JᵀJ + τI)d + (τ/η) Cᵀ(Cd - δ) = 0 at two different poses.
+    const result = finish(S.correctDrag(input, beta, delta, 1, () => true, null, xz));
+    const tau = 1e-6*rows.vertexScale, d = result.beta.map((x,i) => x-beta[i]);
+    const residual = d.map((x,k) => tau*x + (k === 1 ? 0 : tau*(x-delta[k])/eta));
+    const points = S.coordinates(model, beta);
+    for (const anchor of [1,3]) {
+      const j = points[3].map((x,k) => 2*(x-points[anchor-1][k]));
+      const jd = j.reduce((s,x,k) => s+x*d[k], 0);
+      j.forEach((x,k) => { residual[k] += x*jd; });
+    }
+    assert.ok(Math.hypot(...residual) < 1e-12);
+    assert.ok(d[2] > 0.02);
+  }
+});
+
+test("a projected tray drag uses the motion of both corners and the original exact correction", () => {
+  const model = S.toMasters(models.tray), rows = S.constraints(model, null);
+  const input = S.dragInput(model, rows, 5), beta = model.initialBeta;
+  const points = S.coordinates(model, beta), a = points[0], b = points[4];
+  const tangent = [0, b[2]-a[2], a[1]-b[1]];
+  const delta = tangent.map(x => 0.08*x), seed = beta.slice();
+  // Both corners move equally, so the free tangent has G = 2. Its response
+  // is 1/(1 + 2η). Modal correction must ignore a permissive edge shortcut.
+  const offset = 3*model.masterRows[4].index[0];
+  for (let k = 0; k < 3; k++) seed[offset+k] += delta[k]/1.25;
+  const expected = S.correct(seed, input.system);
+  const result = finish(S.correctDrag(input, beta, delta, 1, () => true, null, [xz[0],tangent]));
+  assert.equal(result.iterations, expected.iterations);
+  assert.ok(result.iterations > 1);
+  assert.ok(Math.hypot(...result.beta.map((x,i) => x-expected.beta[i])) < 1e-10);
+});
+
 test("unstable elimination order can change masters without changing rigid panels", () => {
   const model = C.build(grid(16, (i,j) => (16*i+j)%5 === 0));
   assert.equal(model.free, 82);
@@ -129,14 +169,14 @@ test("small squared-length residual alone cannot publish a distorted short edge"
   assert.ok(error(finish(steps).beta) <= 1e-4);
 });
 
-test("dragging either corner moves only its tray flap, including after switching flaps", () => {
+for (const axes of [null, xz]) test((axes ? "projected" : "point") + " drags isolate each tray flap after switching corners", () => {
   const model = S.toMasters(models.tray), rows = S.constraints(model, null);
   let beta = model.initialBeta.slice();
   for (const node of [5,7,9,11,6,8,10,12]) {
     const before = S.coordinates(model, beta);
     const input = S.dragInput(model, rows, node);
     const error = b => S.edgeError(model, S.coordinates(model, b));
-    const steps = S.correctDrag(input, beta, [0,0,0.08], 1, b => error(b) <= 5e-5, b => error(b) <= 1e-4);
+    const steps = S.correctDrag(input, beta, [0,0,0.08], 1, b => error(b) <= 5e-5, b => error(b) <= 1e-4, axes);
     beta = finish(steps).beta;
     const after = S.coordinates(model, beta);
     assert.ok(error(beta) <= 1e-4);
@@ -165,9 +205,40 @@ test("a fixed panel separates a folded strip and a projected user drawing", () =
   const model = C.build({outline: [[-3,-1],[3,-1],[3,1],[-3,1]], creases});
   const rows = S.constraints(model, null);
   const node = model.vertices.findIndex(([x]) => x === -3)+1;
-  const {direction} = S.dragInput(model, rows, node);
+  const input = S.dragInput(model, rows, node), {direction} = input;
   assert.ok(direction);
+  assert.notEqual(input.system, rows);
+  assert.equal(input.system.exact, false);
   model.masterVertex.forEach((v, i) => { if (model.vertices[v][0] >= 1) assert.equal(direction[i], 0); });
+  const before = S.coordinates(model, model.initialBeta);
+  const beta = projectedStep(model, input, model.initialBeta);
+  const after = S.coordinates(model, beta);
+  assert.notDeepEqual(after[node-1], before[node-1]);
+  for (let i = 0; i < after.length; i++) if (before[i][0] >= 1) assert.deepEqual(after[i], before[i]);
   const checker = models.checker, full = S.constraints(checker, null);
   assert.equal(S.dragInput(checker, full, 1).system, full);
+});
+
+function projectedStep(model, input, beta) {
+  const error = b => S.edgeError(model, S.coordinates(model, b));
+  const result = finish(S.correctDrag(input, beta, [0.005,0,0.015], 1,
+    b => error(b) <= 5e-5, b => error(b) <= 1e-4, xz));
+  assert.ok(!result.rejected && error(result.beta) <= 1e-4);
+  return result.beta;
+}
+
+test("a second gesture cannot leave stale Gauss-Newton factors in a projected drag", () => {
+  for (const model of [models.checker, models.cloth]) {
+    const rows = S.constraints(model, null), input = S.dragInput(model, rows, 25);
+    const beta = projectedStep(model, input, model.initialBeta);
+    assert.equal(input.pose, beta);
+    assert.equal(input.version, rows.factor.version);
+    // The pose still matches, but the numeric buffer is now for another point.
+    projectedStep(model, S.dragInput(model, rows, 1), model.initialBeta);
+    assert.notEqual(input.version, rows.factor.version);
+    const actual = projectedStep(model, input, beta);
+    const fresh = projectedStep(model, S.dragInput(model, rows, 25), beta);
+    assert.deepEqual(actual, fresh);
+    assert.notDeepEqual(actual, beta);
+  }
 });
