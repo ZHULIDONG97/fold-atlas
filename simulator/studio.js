@@ -25,7 +25,7 @@ const textByLanguage={
   }
 };
 let language="zh", hintKind="idle", hintNode=0;
-let model, fixedNodes, rows, beta, dragRadius, gesture=null, frame=0;
+let model, fixedNodes, rows, beta, gesture=null, frame=0;
 const touchPoints=new Map();
 
 function showHint(kind="idle",node=0) {
@@ -84,11 +84,6 @@ function activateModel(next) {
   editButton.hidden=false;labelDrawingEntry();
   canvas.setAttribute("aria-label",textByLanguage[language].canvas);
   fixedNodes=FoldSolver.supportNodes(model);
-  // Brush radius: the model's own, otherwise 1.5 mean crease lengths.
-  dragRadius=model.dragRadius||1.5*model.edges.reduce((sum,[a,b])=>{
-    const p=model.vertices[a-1],q=model.vertices[b-1];
-    return sum+Math.hypot(p[0]-q[0],p[1]-q[1],p[2]-q[2]);
-  },0)/model.edges.length;
   rows=FoldSolver.constraints(model,null);
   beta=Float64Array.from(model.initialBeta);
   camera.model=model;
@@ -114,18 +109,13 @@ function* dragSteps(node,target) {
   const distance=Math.hypot(dx,dy);
   if(distance<.65) return false;
   const delta=camera.worldDisplacement(dx,dy);
-  const leverage=FoldSolver.leverage(model,node);
-  if(leverage<1e-12) return false;
-  // Reuse both the prediction and the active constraint set for this gesture.
+  // Cache the single-point prediction and active constraints for this gesture.
   const drag=gesture?.node===node ? gesture : {};
-  const {system,weights,brush}=drag.input ??= FoldSolver.dragInput(model,rows,node,dragRadius);
-  const increment=brush ? null : weights.map(w=>w ? delta.map(v=>v*w) : [0,0,0]);
-  // The projected brush already has unit response at the picked vertex.
-  let scale=Math.min(1,(model.dragStep||.14)/Math.hypot(...delta))/(brush ? 1 : leverage);
+  const input=drag.input ??= FoldSolver.dragInput(model,rows,node);
+  if(!input.direction) return false;
+  let scale=Math.min(1,(model.dragStep||.14)/Math.hypot(...delta));
   for(let retry=0;retry<3;retry++,scale*=.35) {
     try {
-      const seed=brush ? beta.map((b,i)=>b+scale*delta[i%3]*brush[Math.floor(i/3)])
-        : FoldSolver.predict(model,beta,increment,scale);
       // Check each candidate once, in a buffer separate from the visible mesh.
       // A small normalized residual can still fail the absolute length test.
       let checked,points,error;
@@ -138,7 +128,7 @@ function* dragSteps(node,target) {
         return error;
       };
       const accept=b=>edgeError(b)<=5e-5, valid=b=>edgeError(b)<=1e-4;
-      const solution=yield* FoldSolver.correctSteps(seed,system,1e-8,false,accept,valid);
+      const solution=yield* FoldSolver.correctDrag(input,beta,delta,scale,accept,valid);
       if(!valid(solution.beta)) continue;
       beta=solution.beta;
       camera.points=points;

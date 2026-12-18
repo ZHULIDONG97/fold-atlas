@@ -45,7 +45,7 @@
     vertices.forEach((_, v) => {if (!pinned.has(v+1)) dof[v] = free++;});
     return {
       sparse: true, vertices, edges, faces, assignments, fixedFace, dof, free,
-      initialBeta: new Float64Array(3*free), dragStep: .3*Math.min(a, b), dragRadius: 1.5*Math.min(a, b), initialView: [.62, .9],
+      initialBeta: new Float64Array(3*free), dragStep: .3*Math.min(a, b), initialView: [.62, .9],
       mobility: 3*vertices.length-edges.length-6,
       source: "cloth.js · triangulated Miura-ori, "+cols+"×"+rows+" cells, γ="+sector+"°, fold "+fold+"°"
     };

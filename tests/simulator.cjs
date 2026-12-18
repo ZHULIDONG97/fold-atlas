@@ -32,33 +32,78 @@ test("default and solver selection for the built-in models", () => {
     assert.equal(rows.sparse, true, name);
     assert.equal(rows.exact, small, name);
     assert.equal(rows.muFloor, small ? 0.05 : 0, name);
-    assert.equal(rows.projectDrag, name === "checker", name);
+    assert.equal(rows.modal, small, name);
   }
 });
 
-test("drawn meshes reuse the split graph and project only coupled large systems", () => {
-  for (const [n, diagonal, project] of [[4, () => false, false], [12, () => true, false],
-    [12, (i,j) => (i+j)%2 === 0, true], [16, (i,j) => (i+j)%2 === 0, true]]) {
+function finish(steps) {
+  let step;
+  do { step = steps.next(); } while (!step.done);
+  return step.value;
+}
+
+// A unit response at the picked vertex, with minimum total vertex motion,
+// satisfies BᵀB d = c Bᵀeᵢ. This fails if a neighbour also receives input.
+function checkPoint(model, rows, node) {
+  const {direction} = S.dragInput(model, rows, node);
+  const picked = model.masterRows[node-1];
+  if (!picked.index.length) return assert.equal(direction, null);
+  assert.ok(direction);
+  const response = ({index, coef}) => index.reduce((s,k,i) => s+direction[k]*coef[i], 0);
+  assert.ok(Math.abs(response(picked)-1) < 1e-10);
+  if (model.dof) {
+    assert.equal(direction.filter(Boolean).length, 1);
+    assert.equal(direction[model.dof[node-1]], 1);
+    return;
+  }
+  const product = new Float64Array(model.free);
+  for (const row of model.masterRows) {
+    const y = response(row);
+    row.index.forEach((k,i) => { product[k] += row.coef[i]*y; });
+  }
+  const scale = product[picked.index[0]]/picked.coef[0];
+  picked.index.forEach((k,i) => { product[k] -= scale*picked.coef[i]; });
+  assert.ok(Math.hypot(...product) < 1e-8*Math.max(1,scale), "nonlocal input at P"+node);
+}
+
+test("only the picked vertex drives each built-in model and drawn mesh", () => {
+  const check = model => {
+    const rows = S.constraints(model, null);
+    for (let i = 1; i <= model.vertices.length; i++) checkPoint(model, rows, i);
+    if (model.dof) assert.equal(rows.factor.metric, undefined);
+  };
+  for (const source of Object.values(models)) check(S.toMasters(source));
+  for (const [n, diagonal] of [[4, () => false], [12, () => true],
+    [12, (i,j) => (i+j)%2 === 0], [16, (i,j) => (i+j)%2 === 0]]) {
     const draft = grid(n, diagonal);
     const model = C.build(draft, true, C.graph(draft));
     assert.deepEqual(model, C.build(draft));
-    assert.equal(S.constraints(model, null).projectDrag, project);
-    if (!project) continue;
-    const node = model.masterVertex[0]+1;
-    const weights = model.vertices.map(([x,y]) => Math.exp(-4*(x*x+y*y)));
-    const brush = S.projectBrush(model, node, weights);
-    assert.ok(brush);
-    assert.ok(Math.abs(brush[0]-1) < 1e-10);
-    // After normalizing at the picked node, BᵀB times the brush must be parallel to Bᵀw.
-    const a = new Float64Array(model.free), b = new Float64Array(model.free);
-    model.masterRows.forEach(({index,coef}, v) => {
-      const value = index.reduce((s,k,i) => s+brush[k]*coef[i], 0);
-      index.forEach((k,i) => { a[k] += coef[i]*value; b[k] += coef[i]*weights[v]; });
-    });
-    const dot = (u,v) => u.reduce((s,x,i) => s+x*v[i],0);
-    const scale = dot(a,b)/dot(b,b);
-    assert.ok(Math.hypot(...a.map((x,i) => x-scale*b[i])) < 1e-7*Math.hypot(...a));
-    if (model.free > 128) assert.equal(model.brushFactor, undefined);
+    check(model);
+  }
+});
+
+test("sparse drag corrections agree with single-point drags in the original modal basis", () => {
+  const delta = [0.008,-0.014,0.037];
+  for (const [name, source] of Object.entries(models)) {
+    if (!source.basis) continue;
+    const model = S.toMasters(source), rows = S.constraints(model, null);
+    const original = S.constraints(source, null);
+    original.residualLimit = 1e-8*Math.sqrt(original.length)*rows.scale;
+    const n = model.free;
+    for (const [i, row] of source.basis.entries()) {
+      const gain = row.reduce((sum,x) => sum+x*x, 0);
+      if (gain < 1e-12) continue;
+      const seed = Float64Array.from(source.initialBeta, (b,j) =>
+        b+delta[Math.floor(j/n)]*row[j%n]/gain);
+      const reference = S.coordinates(source, S.correct(seed, original).beta);
+      const input = S.dragInput(model, rows, i+1);
+      // Even if the interactive edge check would accept immediately, the
+      // original examples must run their modal correction to convergence.
+      const result = finish(S.correctDrag(input, model.initialBeta, delta, 1, () => true));
+      const actual = S.coordinates(model, result.beta);
+      actual.forEach((point, v) => point.forEach((x,k) =>
+        assert.ok(Math.abs(x-reference[v][k]) < 1e-5, name+" P"+(i+1)+" changed P"+(v+1))));
+    }
   }
 });
 
@@ -81,9 +126,7 @@ test("small squared-length residual alone cannot publish a distorted short edge"
   assert.ok(error(seed) > 1e-4);
   assert.ok(S.residualNorm(rows, seed) < 1e-6);
   const steps = S.correctSteps(seed, rows, 1e-8, false, b => error(b) <= 5e-5, b => error(b) <= 1e-4);
-  let step;
-  do { step = steps.next(); } while (!step.done);
-  assert.ok(error(step.value.beta) <= 1e-4);
+  assert.ok(error(finish(steps).beta) <= 1e-4);
 });
 
 test("dragging either corner moves only its tray flap, including after switching flaps", () => {
@@ -91,15 +134,10 @@ test("dragging either corner moves only its tray flap, including after switching
   let beta = model.initialBeta.slice();
   for (const node of [5,7,9,11,6,8,10,12]) {
     const before = S.coordinates(model, beta);
-    const {weights, system} = S.dragInput(model, rows, node, 2.25);
-    assert.equal(weights[node-1], 1);
-    assert.equal(weights.filter(Boolean).length, 1);
-    const seed = S.predict(model, beta, weights.map(w => [0,0,0.08*w]));
+    const input = S.dragInput(model, rows, node);
     const error = b => S.edgeError(model, S.coordinates(model, b));
-    const steps = S.correctSteps(seed, system, 1e-8, false, b => error(b) <= 5e-5, b => error(b) <= 1e-4);
-    let step;
-    do { step = steps.next(); } while (!step.done);
-    beta = step.value.beta;
+    const steps = S.correctDrag(input, beta, [0,0,0.08], 1, b => error(b) <= 5e-5, b => error(b) <= 1e-4);
+    beta = finish(steps).beta;
     const after = S.coordinates(model, beta);
     assert.ok(error(beta) <= 1e-4);
     const flap = model.faces.find(face => face.includes(node));
@@ -112,11 +150,12 @@ test("dragging either corner moves only its tray flap, including after switching
 
 test("a fixed panel separates a folded strip and a projected user drawing", () => {
   const strip = S.toMasters(models.accordion), stripRows = S.constraints(strip, null);
-  const system = node => S.dragInput(strip, stripRows, node, 10).system;
+  const system = node => S.dragInput(strip, stripRows, node).system;
   assert.equal(system(1), system(6));
   assert.notEqual(system(1), system(16));
+  assert.equal(system(1).residualLimit, 1e-8*Math.sqrt(stripRows.count)*stripRows.scale);
 
-  // The widest panel fixes the middle. Use a radius covering both sides.
+  // The widest panel fixes the middle.
   const creases = [];
   for (const sign of [-1,1]) for (let i = 0; i < 12; i++) {
     const x = sign*(1+i/6);
@@ -126,10 +165,9 @@ test("a fixed panel separates a folded strip and a projected user drawing", () =
   const model = C.build({outline: [[-3,-1],[3,-1],[3,1],[-3,1]], creases});
   const rows = S.constraints(model, null);
   const node = model.vertices.findIndex(([x]) => x === -3)+1;
-  const {weights, brush} = S.dragInput(model, rows, node, 10);
-  assert.ok(brush && weights.filter(Boolean).length > 1);
-  model.vertices.forEach(([x], i) => { if (x >= 1) assert.equal(weights[i], 0); });
-  model.masterVertex.forEach((v, i) => { if (model.vertices[v][0] >= 1) assert.equal(brush[i], 0); });
+  const {direction} = S.dragInput(model, rows, node);
+  assert.ok(direction);
+  model.masterVertex.forEach((v, i) => { if (model.vertices[v][0] >= 1) assert.equal(direction[i], 0); });
   const checker = models.checker, full = S.constraints(checker, null);
-  assert.equal(S.dragInput(checker, full, 1, 1).system, full);
+  assert.equal(S.dragInput(checker, full, 1).system, full);
 });
