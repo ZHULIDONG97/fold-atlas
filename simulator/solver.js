@@ -89,10 +89,12 @@ const FoldSolver = (() => {
       for (let k = 0; k < 3; k++) p[3*e+k] = model.vertices[i-1][k] - model.vertices[j-1][k];
     });
     const n = 3*model.free, u = {start, index: Int32Array.from(index), coef: Float64Array.from(coef)};
+    let scale = 1;
+    for (let i = 0; i < p.length; i += 3) scale = Math.max(scale, p[i]**2 + p[i+1]**2 + p[i+2]**2);
     if (!model.factorPattern) model.factorPattern = symbolic(model, u, count, n);
-    return {sparse: true, count, u, p, n, factor: model.factorPattern,
+    return {sparse: true, count, u, p, n, scale, factor: model.factorPattern,
       // Measured defaults: small master-node models keep the exact Hessian of the MATLAB LM;
-      // large ones use Gauss-Newton. Identity (triangle) sheets need no damping floor.
+      // large ones use Gauss-Newton. muFloor applies to the initial damping only.
       exact: model.exactHessian ?? n <= 60, muFloor: model.muFloor ?? (model.dof ? 0 : 0.05)};
   }
 
@@ -127,6 +129,33 @@ const FoldSolver = (() => {
         for (let j = 0; j < r; j++) next[axis*r+j] += scale * delta[axis] * model.basis[i][j];
     });
     return next;
+  }
+
+  // Spatial brush weights w are scalar: all axes use the same displacement
+  // direction. For a non-orthogonal master basis B, project via BᵀB once per
+  // picked node. Only the 94-master checker opts into this small dense solve.
+  function projectBrush(model, node, weights) {
+    const m = model.free, basis = masterRows(model);
+    if (!model.brushFactor) {
+      const gram = vector(m*m);
+      for (const {index, coef} of basis) {
+        for (let i = 0; i < index.length; i++) for (let j = 0; j < index.length; j++)
+          gram[index[i]*m+index[j]] += coef[i]*coef[j];
+      }
+      model.brushFactor = cholesky(gram, 0, m);
+      if (!model.brushFactor) return null;
+    }
+    const gradient = vector(m);
+    basis.forEach(({index, coef}, v) => {
+      for (let t = 0; t < index.length; t++) gradient[index[t]] -= coef[t]*weights[v];
+    });
+    const brush = newtonStep(model.brushFactor, gradient);
+    const {index, coef} = basis[node-1];
+    let gain = 0;
+    for (let t = 0; t < index.length; t++) gain += coef[t]*brush[index[t]];
+    if (!(gain > 1e-8)) return null;
+    for (let i = 0; i < m; i++) brush[i] /= gain;
+    return brush;
   }
 
   function leverage(model, node) {
@@ -220,12 +249,6 @@ const FoldSolver = (() => {
   const dense = {
     evaluate,
     cholesky,
-    quadratic(hessian, d) {
-      const n = d.length;
-      let sum = 0;
-      for (let i = 0; i < n; i++) sum += d[i]*dot(hessian.subarray(i*n, (i+1)*n), d);
-      return sum;
-    },
     rowScale(hessian, rows, n) {
       let hScale = 1;
       for (let i = 0; i < n; i++) {
@@ -237,21 +260,24 @@ const FoldSolver = (() => {
     }
   };
 
-  // Sparse Cholesky for the large sheets. Vertices are ordered by geometric nested dissection,
-  // the symbolic factor is built once per model, and J'J is assembled straight into the
-  // pattern of L, so each LM step costs a numeric factorization over the fill only.
-  function dissect(vertices, list, neighbours) {
-    if (list.length <= 12) return list;
-    const spread = axis => Math.max(...list.map(v => vertices[v][axis])) - Math.min(...list.map(v => vertices[v][axis]));
-    const axis = spread(0) >= spread(1) ? 0 : 1;
-    const sorted = list.slice().sort((p, q) => vertices[p][axis] - vertices[q][axis] || vertices[p][1-axis] - vertices[q][1-axis]);
-    const cut = vertices[sorted[sorted.length >> 1]][axis];
-    let left = sorted.filter(v => vertices[v][axis] < cut), right = sorted.filter(v => vertices[v][axis] >= cut);
-    if (!left.length || !right.length) {left = sorted.slice(0, sorted.length >> 1); right = sorted.slice(sorted.length >> 1);}
-    const onRight = new Set(right);
-    const separator = left.filter(v => neighbours[v].some(u => onRight.has(u)));
-    const cutOff = new Set(separator);
-    return [...dissect(vertices, left.filter(v => !cutOff.has(v)), neighbours), ...dissect(vertices, right, neighbours), ...separator];
+  // Eliminate one master (all three coordinates) at a time. Account for fill
+  // when choosing the next smallest neighbourhood. This runs once per model.
+  function minimumDegree(neighbours) {
+    const order = [];
+    while (order.length < neighbours.length) {
+      let v = -1;
+      for (let i = neighbours.length-1; i >= 0; i--) {
+        if (neighbours[i] && (v < 0 || neighbours[i].size < neighbours[v].size)) v = i;
+      }
+      const adjacent = neighbours[v];
+      for (const i of adjacent) {
+        neighbours[i].delete(v);
+        for (const j of adjacent) if (j !== i) neighbours[i].add(j);
+      }
+      neighbours[v] = null;
+      order.push(v);
+    }
+    return order;
   }
 
   function symbolic(model, u, count, n) {
@@ -259,9 +285,7 @@ const FoldSolver = (() => {
     for (let e = 0; e < count; e++) for (let x = u.start[e]; x < u.start[e+1]; x++) for (let y = u.start[e]; y < x; y++) {
       neighbours[u.index[x]].add(u.index[y]); neighbours[u.index[y]].add(u.index[x]);
     }
-    const lists = neighbours.map(set => [...set]);
-    const where = Array.from(model.masterVertex, v => model.vertices[v]);
-    const order = dissect(where, Array.from({length: free}, (_, m) => m), lists);
+    const order = minimumDegree(neighbours);
     // perm[new] = old scalar coordinate, place[old] = new.
     const perm = new Int32Array(n), place = new Int32Array(n);
     order.forEach((m, t) => {
@@ -314,7 +338,7 @@ const FoldSolver = (() => {
     evaluate(rows, beta, start, lambda, derivatives) {
       const {count, u, p, n, exact} = rows, s = rows.factor, slots = s.edgeSlots;
       const gradient = derivatives ? vector(n) : null;
-      const hessian = derivatives ? vector(s.size) : null;
+      const hessian = derivatives ? (s.hessian ??= vector(s.size)).fill(0) : null;
       let squares = 0;
       const d = [0, 0, 0];
       for (let e = 0; e < count; e++) {
@@ -333,13 +357,25 @@ const FoldSolver = (() => {
         // J'J positive semidefinite; the exact option adds the curvature 2 r u_x u_y on k = l.
         for (let x = first; x < last; x++) for (let k = 0; k < 3; k++)
           gradient[3*u.index[x]+k] += 2*d[k]*u.coef[x]*residual;
+        // Every master pair contributes the same symmetric 3x3 outer
+        // product scaled by u_x u_y. Compute the six entries once per edge.
+        const shift = exact ? 2*residual : 0;
+        const xx = 4*d[0]*d[0] + shift, xy = 4*d[0]*d[1], xz = 4*d[0]*d[2];
+        const yy = 4*d[1]*d[1] + shift, yz = 4*d[1]*d[2], zz = 4*d[2]*d[2] + shift;
         let t = s.slotStart[e];
         for (let x = first; x < last; x++) for (let y = first; y <= x; y++) {
           const uu = u.coef[x]*u.coef[y];
-          for (let k = 0; k < 3; k++) for (let l = 0; l < 3; l++) {
-            if (x === y && l > k) continue;
-            hessian[slots[t++]] += uu*(4*d[k]*d[l] + (exact && k === l ? 2*residual : 0));
+          hessian[slots[t++]] += uu*xx;
+          if (x !== y) {
+            hessian[slots[t++]] += uu*xy;
+            hessian[slots[t++]] += uu*xz;
           }
+          hessian[slots[t++]] += uu*xy;
+          hessian[slots[t++]] += uu*yy;
+          if (x !== y) hessian[slots[t++]] += uu*yz;
+          hessian[slots[t++]] += uu*xz;
+          hessian[slots[t++]] += uu*yz;
+          hessian[slots[t++]] += uu*zz;
         }
       }
       let penalty = 0;
@@ -350,24 +386,48 @@ const FoldSolver = (() => {
       }
       return {f: (squares+lambda*penalty)/2, residual: Math.sqrt(squares), gradient, hessian};
     },
-    // Left-looking numeric factorization over the symbolic pattern.
+    // The three columns for one master have identical structure below the
+    // diagonal block. Update them together, preserving scalar subtraction order.
     cholesky(matrix, damping, n, rows) {
       const {start, rowIndex, rowStart, rowSlot, rowColumn} = rows.factor;
-      const l = Float64Array.from(matrix), work = vector(n);
-      for (let j = 0; j < n; j++) {
-        const first = start[j], last = start[j+1];
-        for (let p = first; p < last; p++) work[rowIndex[p]] = l[p];
-        work[j] += damping;
-        for (let r = rowStart[j]; r < rowStart[j+1]; r++) {
-          const q = rowSlot[r], end = start[rowColumn[r]+1], ljk = l[q];
-          for (let p = q; p < end; p++) work[rowIndex[p]] -= ljk*l[p];
+      const l = rows.factor.numeric ??= vector(matrix.length);
+      const work = rows.factor.work ??= vector(3*n);
+      for (let j = 0; j < n; j += 3) {
+        const a = start[j], b = start[j+1], c = start[j+2], u = 3*j;
+        // Gather three lower columns in row-major scratch space.
+        for (let axis = 0; axis < 3; axis++) {
+          for (let p = start[j+axis]; p < start[j+axis+1]; p++)
+            work[3*rowIndex[p]+axis] = matrix[p];
         }
-        const pivot = work[j];
-        if (!(pivot > 0)) return null;
-        const diagonal = Math.sqrt(pivot);
-        l[first] = diagonal;
-        for (let p = first+1; p < last; p++) l[p] = work[rowIndex[p]]/diagonal;
-        for (let p = first; p < last; p++) work[rowIndex[p]] = 0;
+        work[u] += damping; work[u+4] += damping; work[u+8] += damping;
+        // Only the lower triangle of the leading block is read below.
+        work[u+1] = work[u+2] = work[u+5] = 0;
+        for (let r = rowStart[j]; r < rowStart[j+1]; r += 3) {
+          const q = rowSlot[r], s = rowSlot[r+1], t = rowSlot[r+2];
+          const x0 = l[q], x1 = l[s], x2 = l[t];
+          const y0 = l[q+1], y1 = l[s+1], y2 = l[t+1];
+          const z0 = l[q+2], z1 = l[s+2], z2 = l[t+2];
+          const len = start[rowColumn[r]+1] - q;
+          for (let i = 0; i < len; i++) {
+            const k = 3*rowIndex[q+i], f = l[q+i], g = l[s+i], h = l[t+i];
+            work[k]   = work[k]   - x0*f - x1*g - x2*h;
+            work[k+1] = work[k+1] - y0*f - y1*g - y2*h;
+            work[k+2] = work[k+2] - z0*f - z1*g - z2*h;
+          }
+        }
+        // Factor the diagonal block and solve for each remaining row.
+        const d0 = l[a] = Math.sqrt(work[u]);
+        const x = l[a+1] = work[u+3]/d0, y = l[a+2] = work[u+6]/d0;
+        const d1 = l[b] = Math.sqrt(work[u+4]-x*x);
+        const z = l[b+1] = (work[u+7]-x*y)/d1;
+        const d2 = l[c] = Math.sqrt(work[u+8]-y*y-z*z);
+        if (!(d0 > 0 && d1 > 0 && d2 > 0)) return null;
+        for (let i = 3; i < b-a; i++) {
+          const k = 3*rowIndex[a+i];
+          const f = l[a+i] = work[k]/d0;
+          const g = l[b+i-1] = (work[k+1]-x*f)/d1;
+          l[c+i-2] = (work[k+2]-y*f-z*g)/d2;
+        }
       }
       return l;
     },
@@ -386,16 +446,6 @@ const FoldSolver = (() => {
       const result = vector(n);
       for (let j = 0; j < n; j++) result[perm[j]] = x[j];
       return result;
-    },
-    quadratic(hessian, d, rows) {
-      const {perm, start, rowIndex} = rows.factor;
-      let sum = 0;
-      for (let j = 0; j < d.length; j++) {
-        const dj = d[perm[j]];
-        sum += hessian[start[j]]*dj*dj;
-        for (let p = start[j]+1; p < start[j+1]; p++) sum += 2*hessian[p]*dj*d[perm[rowIndex[p]]];
-      }
-      return sum;
     },
     rowScale(hessian, rows, n) {
       const {start, rowIndex} = rows.factor, sums = vector(n);
@@ -421,10 +471,10 @@ const FoldSolver = (() => {
   // accept(beta), when given, ends the iteration as soon as the caller already accepts beta
   // (the page's edge-length check); the residual and gradient tests stay as they were.
   function* correctSteps(start, rows, lambda = 1e-6, captureStates = false, accept = null) {
-    const {evaluate, cholesky, quadratic, rowScale} = rows.sparse ? sparse : dense;
+    const {evaluate, cholesky, rowScale} = rows.sparse ? sparse : dense;
     const n = start.length, trace = [], states = [];
     const count = rows.sparse ? rows.count : rows.length;
-    const scale = rows.sparse ? Math.max(1, ...Array.from({length: count}, (_, e) => rows.p[3*e]**2+rows.p[3*e+1]**2+rows.p[3*e+2]**2))
+    const scale = rows.sparse ? rows.scale
       : Math.max(1, ...rows.map(row => Math.max(norm(row.p)*norm(row.q), Math.abs(row.offset))));
     let beta = start.slice(), mu, muMin, muMax;
     for (let iter = 1; iter <= 300; iter++) {
@@ -433,23 +483,24 @@ const FoldSolver = (() => {
       trace.push(residual);
       if (mu === undefined) {
         const hScale = rowScale(hessian, rows, n);
-        // A large sheet has many soft modes; a 0.05 floor would damp them into linear convergence.
+        // The initial damping is allowed to decrease after a successful trial.
         mu = Math.max(rows.sparse ? (rows.muFloor || 0) : 0.05, 1e-6*hScale);
         muMin = Number.EPSILON*hScale;
         muMax = 1e12*hScale;
-        // The same power-of-two shift as the MATLAB minimum-eigenvalue bound.
-        while (!cholesky(hessian, mu-Math.sqrt(Number.EPSILON)*hScale, n, rows)) {
+        // For Gauss-Newton, JᵀJ + λI is positive semidefinite (λ ≥ 0).
+        // The actual solve below still retries a failed numerical factorization.
+        while ((!rows.sparse || rows.exact || lambda < 0) && !cholesky(hessian, mu-Math.sqrt(Number.EPSILON)*hScale, n, rows)) {
           mu *= 2;
           if (mu > muMax) throw Error('无法初始化正定阻尼系统。');
         }
       }
       if (captureStates) states.push({beta, mu});
-      const finish = reason => ({beta, trace, states, mu, iterations: iter, reason});
+      const finish = reason => ({beta, trace, states, mu, iterations: trace.length, reason});
       // The app accepts a configuration at an edge-length error of 1e-4, so every model stops at a
       // normalized squared-length residual of 1e-6 instead of creeping toward 1e-8.
       if (residual/(Math.sqrt(count)*scale) <= 1e-6) return finish('约束残差');
       if (norm(gradient)/Math.max(1, Math.sqrt(2*f)) <= 1e-6) return finish('梯度');
-      if (accept && accept(beta)) return finish('已满足边长检查');
+      if (accept && (captureStates || iter === 1) && accept(beta)) return finish('已满足边长检查');
       let accepted = false;
       for (let attempt = 0; attempt < 30; attempt++) {
         const l = cholesky(hessian, mu, n, rows);
@@ -457,12 +508,19 @@ const FoldSolver = (() => {
           const d = (rows.sparse ? sparse.solve : newtonStep)(l, gradient, rows);
           if (norm(d)/Math.max(1, norm(beta)) <= 1e-6) return finish('步长');
           const trial = beta.map((b, i) => b+d[i]);
-          const reduction = f-evaluate(rows, trial, start, lambda, false).f;
-          const predicted = -(dot(gradient, d)+0.5*quadratic(hessian, d, rows));
+          const trialState = evaluate(rows, trial, start, lambda, false);
+          const reduction = f-trialState.f;
+          // (H + μI)d = -g gives the predicted decrease without a second pass over H.
+          const predicted = 0.5*(mu*dot(d, d)-dot(gradient, d));
           const rho = predicted > 0 ? reduction/predicted : -Infinity;
           if (rho > 1e-4 && reduction > 0) {
             beta = trial;
             mu = Math.max(mu*Math.max(1/3, 1-(2*rho-1)**3), muMin);
+            // Let the interactive path publish before the next frame and Hessian assembly.
+            if (accept && !captureStates && iter < 300 && accept(beta)) {
+              trace.push(trialState.residual);
+              return finish(trialState.residual/(Math.sqrt(count)*scale) <= 1e-6 ? '约束残差' : '已满足边长检查');
+            }
             accepted = true;
             break;
           }
@@ -478,5 +536,5 @@ const FoldSolver = (() => {
   function supportNodes(model) {
     return model.fixedFace == null ? [model.fixedNode] : model.faces[model.fixedFace-1];
   }
-  return {constraints, toMasters, coordinates, predict, leverage, edgeError, residualNorm, correct, correctSteps, supportNodes};
+  return {constraints, toMasters, coordinates, predict, projectBrush, leverage, edgeError, residualNorm, correct, correctSteps, supportNodes};
 })();

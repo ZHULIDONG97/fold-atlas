@@ -116,22 +116,28 @@ function* dragSteps(node,target) {
   const delta=camera.worldDisplacement(dx,dy);
   const leverage=FoldSolver.leverage(model,node);
   if(leverage<1e-12) return false;
-  // Normalize the modal prediction so a given cursor motion has the same units at every node.
-  const increment=model.vertices.map(()=>[0,0,0]);
-  increment[node-1]=delta;
-  {
-    // A soft Gaussian brush moves the paper around the picked node, so the LM correction pulls
-    // the seed back far less than a single displaced node. Fixed nodes have zero basis rows.
+  // The reference geometry and Gaussian radius stay fixed during a drag.
+  // Cache the projected weights only for the current picked node.
+  const drag=gesture?.node===node ? gesture : null;
+  let brush=drag?.brush, increment;
+  if(!brush) {
     const c=model.vertices[node-1];
-    model.vertices.forEach((p,i)=>{
-      const weight=Math.exp(-((Math.hypot(p[0]-c[0],p[1]-c[1],p[2]-c[2])/dragRadius)**2));
-      if(weight>1e-3) increment[i]=delta.map(v=>v*weight);
+    const weights=model.vertices.map(p=>{
+      const w=Math.exp(-((Math.hypot(p[0]-c[0],p[1]-c[1],p[2]-c[2])/dragRadius)**2));
+      return w>1e-3 ? w : 0;
     });
+    if(model.projectDrag) {
+      brush=FoldSolver.projectBrush(model,node,weights);
+      if(drag) drag.brush=brush;
+    }
+    if(!brush) increment=weights.map(w=>w ? delta.map(v=>v*w) : [0,0,0]);
   }
-  let scale=Math.min(1,(model.dragStep||.14)/Math.hypot(...delta))/leverage;
+  // The projected brush already has unit response at the picked vertex.
+  let scale=Math.min(1,(model.dragStep||.14)/Math.hypot(...delta))/(brush ? 1 : leverage);
   for(let retry=0;retry<3;retry++,scale*=.35) {
     try {
-      const seed=FoldSolver.predict(model,beta,increment,scale);
+      const seed=brush ? beta.map((b,i)=>b+scale*delta[i%3]*brush[Math.floor(i/3)])
+        : FoldSolver.predict(model,beta,increment,scale);
       // λ = 1e-8 and stopping once the configuration already passes the edge check (with a 2×
       // margin) cut the LM tail on near-flat sheets; measured on the 12×12 squares-and-triangles.
       const accept=b=>FoldSolver.edgeError(model,FoldSolver.coordinates(model,b))<=5e-5;
