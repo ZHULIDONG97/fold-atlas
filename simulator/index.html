@@ -4,11 +4,11 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f3f5eb">
   <title>Rigid Origami Simulator · Fold Atlas</title>
-  <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="studio.css?v=66fc2f448a">
   <script defer src="models.js"></script><script defer src="cloth.js?v=633b8ba989"></script><script defer src="solver.js?v=e331301b54"></script>
   <script defer src="contact.js?v=d8fb2fe0ee"></script>
   <script defer src="view.js"></script><script defer src="pattern.js"></script>
-  <script defer src="examples.js"></script><script defer src="editor.js?v=2929a5e356"></script><script defer src="studio.js?v=a08820c514"></script>
+  <script defer src="examples.js"></script><script defer src="editor.js?v=2929a5e356"></script><script defer src="studio.js?v=fa33be174f"></script>
 </head>
 <body>
 <main class="viewport" aria-label="实时折纸">
@@ -38,26 +38,31 @@
       </button>
     </div>
   </header>
-  <section id="draft-tools" class="draft-tools" aria-label="绘图工具" hidden>
-    <strong id="draft-stage"></strong>
-    <div class="draft-actions">
-      <button type="button" data-action="square"></button>
-      <button type="button" data-action="close"></button>
-      <button type="button" data-action="undo"></button>
-      <button type="button" data-action="new"></button>
-      <button type="button" data-action="build" class="primary"></button>
-    </div>
-  </section>
+  <div class="model-actions">
+    <button type="button" id="edit-pattern" class="edit-pattern">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16-1 5 5-1L20 8l-4-4zM13.5 6.5l4 4"/></svg>
+      <span>自绘折纸</span>
+    </button>
+    <section id="draft-tools" class="draft-tools" aria-label="绘图工具" hidden>
+      <strong id="draft-stage"></strong>
+      <div class="draft-actions">
+        <button type="button" data-action="square"></button>
+        <button type="button" data-action="close"></button>
+        <button type="button" data-action="undo"></button>
+        <button type="button" data-action="new"></button>
+        <button type="button" data-action="build" class="primary"></button>
+      </div>
+    </section>
+    <button type="button" id="contact-toggle" role="switch" aria-checked="false">
+      <span>面板接触</span><i aria-hidden="true"></i>
+    </button>
+  </div>
   <form id="endpoint-editor" hidden novalidate autocomplete="off">
     <span class="endpoint-kind"></span>
     <label>X <input type="number" step="any" inputmode="decimal" name="x"></label>
     <label>Y <input type="number" step="any" inputmode="decimal" name="y"></label>
     <button type="submit" aria-label="确认坐标" title="确认坐标">✓</button>
   </form>
-  <button type="button" id="edit-pattern" class="edit-pattern">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16-1 5 5-1L20 8l-4-4zM13.5 6.5l4 4"/></svg>
-    <span>自绘折纸</span>
-  </button>
   <footer><span id="hint" role="status">金色面板固定 · 拖动白点折叠 · 拖动空白旋转 · 滚轮缩放</span></footer>
   <noscript>请启用 JavaScript 以拖动折纸。<br><span lang="en">Enable JavaScript to fold the model.</span></noscript>
 </main>

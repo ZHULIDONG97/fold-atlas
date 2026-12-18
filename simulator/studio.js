@@ -5,6 +5,8 @@ const menu=document.getElementById("model");
 const hint=document.getElementById("hint");
 const languageButton=document.getElementById("language");
 const editButton=document.getElementById("edit-pattern");
+const contactToggle=document.getElementById("contact-toggle");
+const contactKey="foldatlas-contact";
 const editor=new PatternEditor(canvas,activateModel);
 const options=Array.from(menu.options,option=>({option,zh:option.text,en:option.dataset.en}));
 const textByLanguage={
@@ -14,6 +16,8 @@ const textByLanguage={
     gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖动白点折叠 · 滑动空白旋转 · 双指缩放",
     drag:"正在拖动 P{n}",fixed:"固定节点 P{n}",onPanel:"P{n} 属于固定面板",
     keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制",
+    contactLabel:"面板接触",enableContact:"开启接触，防止穿透并允许贴面滑动",disableContact:"关闭接触，允许面板相互穿过",
+    contactInvalid:"无法开启接触 · 请先分开相交的面板或还原构型",
     contact:"面板接触 · 可反向拖动分离",slide:"面板接触 · 沿接触面滑动"
   },
   en:{
@@ -23,16 +27,21 @@ const textByLanguage={
     gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag a vertex to fold · Swipe background to rotate · Pinch to zoom",
     drag:"Dragging P{n}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
     keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction",
+    contactLabel:"Panel contact",enableContact:"Prevent crossings and allow sliding along panels",disableContact:"Allow panels to pass through each other",
+    contactInvalid:"Contact stays off. Separate intersecting panels or reset the model first.",
     contact:"Panels in contact · Drag back to separate",slide:"Sliding along a contact surface"
   }
 };
 let language="zh", hintKind="idle", hintNode=0;
+let contactEnabled=false;
 let model, fixedNodes, rows, beta, contact, gesture=null, frame=0;
 const touchPoints=new Map();
 
 function showHint(kind="idle",node=0) {
   hintKind=kind;hintNode=node;
   if(!model || editor.active) return;
+  if(kind==="contactInvalid") hint.dataset.error="";
+  else delete hint.dataset.error;
   const words=textByLanguage[language];
   if(kind==="idle") {
     const support=model.fixedFace==null?words.pin.replace("{n}",model.fixedNode):words.panel;
@@ -61,13 +70,38 @@ function setLanguage(value) {
   languageButton.title=english?"切换到中文":"Switch to English";
   languageButton.setAttribute("aria-label",languageButton.title);
   camera.fixedPointLabel=words.fixedPoint;
-  editor.language=language;labelDrawingEntry();
+  editor.language=language;labelDrawingEntry();labelContact();
   if (editor.active) editor.update();
   else {showHint(hintKind,hintNode);camera.draw();}
 }
 
 function labelDrawingEntry() {
   editButton.querySelector("span").textContent=draftWords[language][menu.value==="custom"?"edit":"drawOwn"];
+}
+function labelContact() {
+  const words=textByLanguage[language];
+  contactToggle.querySelector("span").textContent=words.contactLabel;
+  contactToggle.title=contactEnabled?words.disableContact:words.enableContact;
+  contactToggle.setAttribute("aria-checked",String(contactEnabled));
+}
+function toggleContact() {
+  // Discard an unfinished correction before changing its collision rules.
+  // Keep the displayed pose, view and drawing intact.
+  if(gesture || job || frame) finish();
+  const enabled=!contactEnabled;
+  try {
+    contact=enabled && model ? new FoldContact(model,camera.points) : null;
+  } catch {
+    // A drag with contact off may have left panels intersecting.
+    showHint("contactInvalid");
+    return;
+  }
+  contactEnabled=enabled;
+  labelContact();
+  try {localStorage.setItem(contactKey,enabled?"on":"off");} catch { /* Session only. */ }
+  if(editor.active) {
+    if(!enabled && editor.error==="overlap") {editor.error=null;editor.update();}
+  } else showHint();
 }
 function openEditor() {
   finish();
@@ -84,7 +118,7 @@ function activateModel(next) {
   // starts with fresh swept bounds, even if the master model was cached.
   const initial=Float64Array.from(next.initialBeta);
   const points=FoldSolver.coordinates(next,initial);
-  const nextContact=new FoldContact(next,points);
+  const nextContact=contactEnabled ? new FoldContact(next,points) : null;
   editor.leave();camera.drawPattern=null;finish();
   model=next;contact=nextContact;
   document.getElementById("reset").hidden=false;document.getElementById("export").hidden=false;
@@ -166,69 +200,73 @@ function* dragSteps(node,target) {
         return total*input.motionWeight<=(1.85*step*length)**2;
       };
       if(solution.rejected || !usable(solution.beta,scale)) continue;
-      let candidate=solution.beta, step=scale, sliding=false;
-      let limit=yield* contact.limit(camera.points,points);
-      // Interpolation can distort lengths. Correct and sweep each shortened
-      // step, including when a turn limit exposes a contact on the way.
-      function* shorten() {
-        const fraction=.9*limit.fraction, seed=beta.slice();
-        for(let i=0;i<seed.length;i++) seed[i]+=fraction*(candidate[i]-beta[i]);
-        step*=fraction;
-        const clipped=yield* FoldSolver.correctDragSeed(input,seed,accept,valid,project);
-        candidate=clipped.beta;
-        if(!usable(candidate,step)) return false;
-        limit=yield* contact.limit(camera.points,points);
-        return true;
-      }
-      if(limit.fraction<1 && !limit.contact && !(yield* shorten())) continue;
-      touching=limit.contact;
-      // Approach distant obstacles with a clipped step first. Project only
-      // close to the surface or when even that approach would be rejected.
-      const minAdvance=.01;
-      // Repeating pressure on a jammed pose should not run the same
-      // contact iterations again. Reconsider on release or lateral motion.
-      const jam=drag.jam;
-      const repeated=jam?.pose===beta && dx*jam.u+dy*jam.v>=jam.distance &&
-        Math.abs(dx*jam.v-dy*jam.u)<.65;
-      if(project && !repeated && limit.plane && limit.fraction<.25 &&
-          (limit.fraction<minAdvance || limit.plane.room<=contact.epsilon)) {
-        const stopError=cursorError(.9*limit.fraction);
-        try {
-          const predict=FoldSolver.slidePredictor(input,beta,delta,step,axes,retry>0);
-          let hit=limit, corrected=null, approx;
-          for(let pass=0;predict && pass<4 && hit.plane;pass++) {
-            // Backtrack the last two trials to reduce nonlinear drift.
-            const fraction=pass<2 ? 1 : .5**(pass-1);
-            const seed=predict(hit.plane,corrected,fraction);
-            if(!seed) break;
-            yield 0;
-            // In dense stacks, find another blocker on the cheap linear
-            // prediction before spending Newton iterations on that step.
-            // A clear prediction never replaces the corrected sweep.
-            if(contact.longScan) {
-              approx=FoldSolver.coordinates(model,seed,approx);
-              const check=yield* contact.limit(camera.points,approx,true);
-              if(check.plane) {hit=check;corrected=null;continue;}
-            }
-            const next=yield* FoldSolver.correctDragSeed(input,seed,accept,valid,true);
-            if(!usable(next.beta,step*fraction) || cursorError()>=stopError-.01) break;
-            hit=yield* contact.limit(camera.points,points,contact.longScan);
-            if(hit.fraction===1) {
-              candidate=next.beta;limit=hit;sliding=true;
-              break;
-            }
-            corrected=next.beta;
-          }
-        } catch {
-          // A failed slide can still use the original checked approach below.
+      let candidate=solution.beta, sliding=false;
+      if(contact) {
+        let step=scale;
+        let limit=yield* contact.limit(camera.points,points);
+        // Interpolation can distort lengths. Correct and sweep each shortened
+        // step, including when a turn limit exposes a contact on the way.
+        function* shorten() {
+          const fraction=.9*limit.fraction, seed=beta.slice();
+          for(let i=0;i<seed.length;i++) seed[i]+=fraction*(candidate[i]-beta[i]);
+          step*=fraction;
+          const clipped=yield* FoldSolver.correctDragSeed(input,seed,accept,valid,project);
+          candidate=clipped.beta;
+          if(!usable(candidate,step)) return false;
+          limit=yield* contact.limit(camera.points,points);
+          return true;
         }
-        if(!sliding) drag.jam={pose:beta,u:dx/distance,v:dy/distance,distance};
+        if(limit.fraction<1 && !limit.contact && !(yield* shorten())) continue;
+        touching=limit.contact;
+        // Approach distant obstacles with a clipped step first. Project only
+        // close to the surface or when even that approach would be rejected.
+        const minAdvance=.01;
+        // Repeating pressure on a jammed pose should not run the same
+        // contact iterations again. Reconsider on release or lateral motion.
+        const jam=drag.jam;
+        const repeated=jam?.pose===beta && dx*jam.u+dy*jam.v>=jam.distance &&
+          Math.abs(dx*jam.v-dy*jam.u)<.65;
+        if(project && !repeated && limit.plane && limit.fraction<.25 &&
+            (limit.fraction<minAdvance || limit.plane.room<=contact.epsilon)) {
+          const stopError=cursorError(.9*limit.fraction);
+          try {
+            const predict=FoldSolver.slidePredictor(input,beta,delta,step,axes,retry>0);
+            let hit=limit, corrected=null, approx;
+            for(let pass=0;predict && pass<4 && hit.plane;pass++) {
+              // Backtrack the last two trials to reduce nonlinear drift.
+              const fraction=pass<2 ? 1 : .5**(pass-1);
+              const seed=predict(hit.plane,corrected,fraction);
+              if(!seed) break;
+              yield 0;
+              // In dense stacks, find another blocker on the cheap linear
+              // prediction before spending Newton iterations on that step.
+              // A clear prediction never replaces the corrected sweep.
+              if(contact.longScan) {
+                approx=FoldSolver.coordinates(model,seed,approx);
+                const check=yield* contact.limit(camera.points,approx,true);
+                if(check.plane) {hit=check;corrected=null;continue;}
+              }
+              const next=yield* FoldSolver.correctDragSeed(input,seed,accept,valid,true);
+              if(!usable(next.beta,step*fraction) || cursorError()>=stopError-.01) break;
+              hit=yield* contact.limit(camera.points,points,contact.longScan);
+              if(hit.fraction===1) {
+                candidate=next.beta;limit=hit;sliding=true;
+                break;
+              }
+              corrected=next.beta;
+            }
+          } catch {
+            // A failed slide can still use the original checked approach below.
+          }
+          if(!sliding) drag.jam={pose:beta,u:dx/distance,v:dy/distance,distance};
+        }
+        // Once contact is established never retry through it with a point step.
+        if(touching && !sliding) {
+          showHint("contact");
+          if(limit.fraction<minAdvance || !(yield* shorten()) || limit.fraction!==1) return false;
+        } else if(limit.fraction!==1) continue;
+        drag.jam=null;
       }
-      // Once contact is established never retry through it with a point step.
-      if(touching && !sliding) {
-        showHint("contact");
-        if(limit.fraction<minAdvance || !(yield* shorten()) || limit.fraction!==1) return false;
-      } else if(limit.fraction!==1) continue;
       // On a long drag, aim for about eight Gauss-Newton iterations by
       // adjusting the next prediction only. Recover the full step gradually.
       if(!input.system.exact) {
@@ -236,7 +274,6 @@ function* dragSteps(node,target) {
         drag.stepFactor=Math.max(.25,Math.min(1,stepFactor*adjustment));
       }
       beta=candidate;
-      drag.jam=null;
       camera.points=points;
       if(sliding) showHint("slide");
       else if(!touching && (hintKind==="contact" || hintKind==="slide")) showHint(gesture?"drag":"keys",node);
@@ -430,6 +467,7 @@ canvas.addEventListener("keydown",e=>{
   camera.draw();
 });
 menu.addEventListener("change",loadModel);
+contactToggle.addEventListener("click",toggleContact);
 editButton.addEventListener("click",openEditor);
 languageButton.addEventListener("click",()=>{
   setLanguage(language==="zh"?"en":"zh");
@@ -449,6 +487,7 @@ document.getElementById("export").addEventListener("click",()=>{
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 let savedLanguage="zh";
+try {contactEnabled=localStorage.getItem(contactKey)==="on";} catch { /* Default off. */ }
 try {savedLanguage=localStorage.getItem("fold-atlas-language") || localStorage.getItem("foldlab-language") || "zh";} catch { /* Use Chinese by default. */ }
 setLanguage(savedLanguage);
 if (location.hash==="#draw") menu.value="custom";

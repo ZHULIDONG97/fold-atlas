@@ -183,31 +183,39 @@ test("cancelling a partial refit cannot leave gaps in the next swept bounds",()=
 
 // Run the actual view, pointer handlers, predictor and corrector. Only the
 // canvas drawing surface and the browser frame clock are simulated.
-function studio() {
+function studio(storage) {
   const nodes={}, frames=new Map(), noop=()=>{};
   const ctx=new Proxy({},{get:(o,k)=>o[k]??noop});
   function element() {
-    const listeners={};
+    const listeners={}, attrs={}, label={};
     return {
       addEventListener(type,f) { (listeners[type]??=[]).push(f); },
+      click() { for (const f of listeners.click||[]) f(); },
       pointer(type,x,y) {
         for (const f of listeners[type]||[]) f({button:0,pointerId:1,pointerType:"mouse",clientX:x,clientY:y});
       },
       clientWidth:1440,clientHeight:900,getBoundingClientRect:()=>({left:0,top:0}),
       dataset:{},style:{},elements:{x:{},y:{}},parentElement:{classList:{add:noop,remove:noop}},
       focus:noop,setPointerCapture:noop,releasePointerCapture:noop,hasPointerCapture:()=>true,
-      getContext:()=>ctx,querySelector:()=>({}),getAttribute:()=>"",setAttribute:noop
+      getContext:()=>ctx,querySelector:()=>label,querySelectorAll:()=>[],toggleAttribute:noop,
+      getAttribute:k=>attrs[k]??"",setAttribute:(k,v)=>{attrs[k]=v;}
     };
   }
   const doc={getElementById:id=>nodes[id]??=element(),querySelector:element,createElement:element,documentElement:{}};
   Object.assign(doc.getElementById("model"),{options:[],value:"tray"});
   let seq=0, time=0;
   const app=new Function("document","window","ResizeObserver","requestAnimationFrame",
-    "cancelAnimationFrame","matchMedia","location","performance",files.map(read).join("\n")+
-    "\nreturn {camera,activateModel,correctToward,canvas,solver:FoldSolver,guard:()=>contact,hint:()=>hintKind}")(
+    "cancelAnimationFrame","matchMedia","location","performance","localStorage",files.map(read).join("\n")+
+    "\nreturn {camera,activateModel,correctToward,canvas,editor,solver:FoldSolver,guard:()=>contact,hint:()=>hintKind}")(
       doc,element(),class {observe(){}},f=>{frames.set(++seq,f);return seq;},i=>frames.delete(i),
-      ()=>({matches:false}),{hash:""},{now:()=>time+=15});
-  return {...app,frames,tick(){const list=[...frames.values()]; frames.clear(); list.forEach(f=>f());}};
+      ()=>({matches:false}),{hash:""},{now:()=>time+=15},storage);
+  return {...app,frames,nodes,toggle:nodes["contact-toggle"],
+    tick(){const list=[...frames.values()]; frames.clear(); list.forEach(f=>f());}};
+}
+function contactStudio() {
+  const app=studio();
+  app.toggle.click();
+  return app;
 }
 function foldedTray(m) {
   const initialBeta=m.initialBeta.slice();
@@ -228,7 +236,7 @@ test("built-in and drawn trays stop at contact, keep independent wings still, an
   const a=[-1,-1], b=[1,-1], c=[1,1], d=[-1,1];
   const draft={outline:[a,[-1,-2],[1,-2],b,[2,-1],[2,1],c,[1,2],[-1,2],d,[-2,1],[-2,-1]],
     creases:[[a,b],[b,c],[c,d],[d,a]]};
-  const app=studio();
+  const app=contactStudio();
   for (const model of [S.toMasters(models.tray),C.build(draft)]) {
     const m=foldedTray(model);
     app.activateModel(m);
@@ -275,8 +283,103 @@ function foldedStrip(left=0,{gap=.00023,scale=1,tri=false,angle=130}={}) {
   return {m,tip:m.vertices.findIndex(([x])=>x===2*scale)};
 }
 
+test("the contact switch starts off, remembers the choice and keeps the current view and pose",()=>{
+  const data=new Map(), storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const app=studio(storage), {toggle,camera}=app;
+  assert.equal(toggle.getAttribute("aria-checked"),"false");
+  assert.equal(app.guard(),null);
+  camera.yaw=.37;camera.zoom=1.25;camera.draw();
+  const [x,y]=camera.projected[4];
+  app.correctToward(5,[x,y-12]);
+  const before=camera.points, copy=before.map(p=>p.slice());
+  toggle.click();
+  const first=app.guard();
+  assert.ok(first);
+  assert.equal(toggle.getAttribute("aria-checked"),"true");
+  assert.equal(camera.points,before);
+  assert.deepEqual(camera.points,copy);
+  assert.equal(camera.yaw,.37);
+  assert.equal(camera.zoom,1.25);
+  app.nodes.language.click();
+  assert.equal(toggle.querySelector("span").textContent,"Panel contact");
+  assert.equal(app.guard(),first);
+  assert.ok(studio(storage).guard());
+  app.nodes.reset.click();
+  assert.ok(app.guard() && app.guard()!==first);
+  app.activateModel(models.checker);
+  assert.ok(app.guard());
+  const points=camera.points;
+  toggle.click();
+  assert.equal(app.guard(),null);
+  assert.equal(camera.points,points);
+  assert.equal(studio(storage).guard(),null);
+});
+
+test("the switch works in the drawing editor and contact applies when the drawing is built",()=>{
+  const app=studio(), {toggle,editor,nodes}=app;
+  nodes["edit-pattern"].click();
+  editor.action("square");
+  const draft=editor.draft;
+  toggle.click();
+  assert.equal(app.guard(),null);
+  assert.equal(editor.draft,draft);
+  assert.equal(toggle.getAttribute("aria-checked"),"true");
+  editor.action("build");
+  assert.ok(!editor.active && app.guard());
+  nodes["edit-pattern"].click();
+  toggle.click();
+  editor.action("build");
+  assert.ok(!editor.active && !app.guard());
+  assert.equal(editor.draft,draft);
+});
+
+test("turning contact off restores free crossing and an intersecting pose cannot silently re-enable it",()=>{
+  const app=contactStudio(), {toggle,camera}=app, {m,tip}=foldedStrip();
+  app.activateModel(m);
+  const move=()=>{
+    const [x,y]=camera.projected[tip];
+    app.correctToward(tip+1,[x+8,y+12]);
+  };
+  move();
+  assert.equal(app.hint(),"slide");
+  assert.ok(camera.points[tip][2]>0);
+  toggle.click();
+  assert.equal(app.guard(),null);
+  move();
+  const crossed=camera.points;
+  assert.ok(crossed[tip][2]<0);
+  toggle.click();
+  assert.equal(app.hint(),"contactInvalid");
+  assert.equal(toggle.getAttribute("aria-checked"),"false");
+  assert.equal(app.guard(),null);
+  assert.equal(camera.points,crossed);
+  app.nodes.reset.click();
+  toggle.click();
+  assert.ok(app.guard());
+  assert.equal(toggle.getAttribute("aria-checked"),"true");
+  assert.equal(app.nodes.hint.dataset.error,undefined);
+});
+
+test("switching off during a pending sweep cancels the stale job",()=>{
+  const app=contactStudio(), {toggle,canvas,camera}=app;
+  app.activateModel(foldedTray(S.toMasters(models.tray)));
+  const before=camera.points, [x,y]=camera.projected[4];
+  let checking=false;
+  app.guard().limit=function*(){checking=true;yield 0;return {fraction:1,contact:false};};
+  canvas.pointer("pointerdown",x,y);
+  canvas.pointer("pointermove",x,y-16);
+  for(let i=0;i<50 && !checking;i++) app.tick();
+  assert.ok(checking && app.frames.size);
+  toggle.click();
+  app.tick();
+  assert.equal(app.guard(),null);
+  assert.equal(app.frames.size,0);
+  assert.equal(camera.points,before);
+  assert.equal(camera.target,null);
+});
+
 test("normal pressure stops, oblique drags slide and reversal releases a drawn strip",()=>{
-  const app=studio(), {camera}=app;
+  const app=contactStudio(), {camera}=app;
   for (const left of [0,22]) {
     const {m,tip}=foldedStrip(left);
     assert.equal(S.constraints(m,null).exact,!left);
@@ -312,7 +415,7 @@ test("normal pressure stops, oblique drags slide and reversal releases a drawn s
 });
 
 test("a turn-limited prediction can still slide when the shorter step hits the support",()=>{
-  const app=studio(), {camera}=app, {m,tip}=foldedStrip(22,{scale:.25});
+  const app=contactStudio(), {camera}=app, {m,tip}=foldedStrip(22,{scale:.25});
   app.activateModel(m);
   const guard=app.guard(), check=guard.limit, trials=[];
   guard.limit=function*(...args) {
@@ -329,7 +432,7 @@ test("a turn-limited prediction can still slide when the shorter step hits the s
 });
 
 test("a second contact on a triangulated strip can take over during a slide",()=>{
-  const app=studio(), {camera}=app, {m,tip}=foldedStrip(0,{scale:4,tri:true,angle:123});
+  const app=contactStudio(), {camera}=app, {m,tip}=foldedStrip(0,{scale:4,tri:true,angle:123});
   app.activateModel(m);
   for (let i=0; i<5; i++) {
     const [x,y]=camera.projected[tip], from=camera.points;
@@ -367,7 +470,7 @@ test("the contact predictor isolates a frozen part and enforces two independent 
 });
 
 test("a shortened step that crosses again during correction cannot reach the display",()=>{
-  const app=studio(), m=foldedTray(S.toMasters(models.tray));
+  const app=contactStudio(), m=foldedTray(S.toMasters(models.tray));
   app.activateModel(m);
   const before=app.camera.points, [x,y]=app.camera.projected[4];
   const g=app.guard(), limit=g.limit;
@@ -388,7 +491,7 @@ test("a shortened step that crosses again during correction cannot reach the dis
 });
 
 test("a failed slide solve still permits a safe shortened approach",()=>{
-  const app=studio(), {camera}=app, {m,tip}=foldedStrip(0,{gap:.00035});
+  const app=contactStudio(), {camera}=app, {m,tip}=foldedStrip(0,{gap:.00035});
   app.activateModel(m);
   const start=camera.points, [x,y]=camera.projected[tip];
   let attempted=false;
@@ -400,7 +503,7 @@ test("a failed slide solve still permits a safe shortened approach",()=>{
 });
 
 test("a length-correct slide crossing the support is rejected after the new sweep",()=>{
-  const app=studio(), {camera}=app, {m,tip}=foldedStrip();
+  const app=contactStudio(), {camera}=app, {m,tip}=foldedStrip();
   app.activateModel(m);
   const start=camera.points, [x,y]=camera.projected[tip];
   const crossed=foldedStrip(0,{gap:-.04}).m.initialBeta;
@@ -416,7 +519,7 @@ test("a length-correct slide crossing the support is rejected after the new swee
 });
 
 test("repeated pressure reuses a stop only until the pointer changes direction",()=>{
-  const app=studio(), {canvas,camera}=app, {m,tip}=foldedStrip();
+  const app=contactStudio(), {canvas,camera}=app, {m,tip}=foldedStrip();
   m.initialView=[0,.2];
   app.activateModel(m);
   const start=camera.points, [x,y]=camera.projected[tip];
@@ -441,7 +544,7 @@ test("repeated pressure reuses a stop only until the pointer changes direction",
 });
 
 test("cancelling a contact projection discards its active set and unpublished positions",()=>{
-  const app=studio(), {canvas,camera}=app, {m,tip}=foldedStrip();
+  const app=contactStudio(), {canvas,camera}=app, {m,tip}=foldedStrip();
   m.initialView=[0,.2];
   app.activateModel(m);
   const start=camera.points, [x,y]=camera.projected[tip];
@@ -462,7 +565,7 @@ test("cancelling a contact projection discards its active set and unpublished po
 });
 
 test("cancel a drag while CCD is pending, then safely resume from the last displayed pose",()=>{
-  const app=studio(), {canvas,camera}=app;
+  const app=contactStudio(), {canvas,camera}=app;
   app.activateModel(foldedTray(S.toMasters(models.tray)));
   const before=camera.points, [x,y]=camera.projected[4];
   assert.equal(camera.pick(x,y),5);
