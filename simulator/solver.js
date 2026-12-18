@@ -275,18 +275,11 @@ const FoldSolver = (() => {
         seed[3*j+2] += step*delta[2];
       }
     }
-    return yield* correctDragSeed(input, seed, accept, valid, !!axes);
-  }
-
-  // A shortened affine step is another seed and still needs the same
-  // correction, tolerances and active partition as the original prediction.
-  function correctDragSeed(input, seed, accept, valid, projected) {
-    const {system} = input;
     // Retain the modal examples' regularization and stopping tests. Drawings
     // and large sheets keep the earlier exit once edges are accurate enough.
     const lambda = system.modal ? 1e-6 : 1e-8;
-    const gnDrag = projected && !system.exact ? input : null;
-    return correctSteps(seed, system, lambda, false, system.modal ? null : accept, valid, gnDrag);
+    const gnDrag = axes && !system.exact ? input : null;
+    return yield* correctSteps(seed, system, lambda, false, system.modal ? null : accept, valid, gnDrag);
   }
 
   function coordinates(model, beta, output) {
@@ -805,5 +798,5 @@ const FoldSolver = (() => {
   function supportNodes(model) {
     return model.fixedFace == null ? [model.fixedNode] : model.faces[model.fixedFace-1];
   }
-  return {constraints, toMasters, coordinates, dragInput, correctDrag, correctDragSeed, edgeError, residualNorm, correct, correctSteps, supportNodes};
+  return {constraints, toMasters, coordinates, dragInput, correctDrag, edgeError, residualNorm, correct, correctSteps, supportNodes};
 })();

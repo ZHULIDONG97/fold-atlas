@@ -13,8 +13,7 @@ const textByLanguage={
     canvas:canvas.getAttribute("aria-label"),fixedPoint:"固定点",panel:"金色面板固定",pin:"仅固定金色节点 P{n}",
     gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖动白点折叠 · 滑动空白旋转 · 双指缩放",
     drag:"正在拖动 P{n}",fixed:"固定节点 P{n}",onPanel:"P{n} 属于固定面板",
-    keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制",
-    contact:"面板接触 · 可反向拖动分离"
+    keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制"
   },
   en:{
     title:"Live origami",models:"Choose an origami model",reset:"Reset model and view",exportFile:"Export current model as FOLD",
@@ -22,12 +21,11 @@ const textByLanguage={
     fixedPoint:"Fixed",panel:"Gold panel fixed",pin:"Gold vertex P{n} fixed",
     gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag a vertex to fold · Swipe background to rotate · Pinch to zoom",
     drag:"Dragging P{n}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
-    keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction",
-    contact:"Panels in contact · Drag back to separate"
+    keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction"
   }
 };
 let language="zh", hintKind="idle", hintNode=0;
-let model, fixedNodes, rows, beta, contact, gesture=null, frame=0;
+let model, fixedNodes, rows, beta, gesture=null, frame=0;
 const touchPoints=new Map();
 
 function showHint(kind="idle",node=0) {
@@ -72,29 +70,24 @@ function labelDrawingEntry() {
 function openEditor() {
   finish();
   menu.value="custom";
-  model=null;contact=null;camera.model=null;camera.drawPattern=()=>editor.draw();
+  model=null;camera.model=null;camera.drawPattern=()=>editor.draw();
   editButton.hidden=true;
   document.getElementById("reset").hidden=true;document.getElementById("export").hidden=true;
   editor.open();
 }
 function activateModel(next) {
+  editor.leave();camera.drawPattern=null;finish();
   // Built-in models ship an orthonormal null-space basis; the solver works on its master-node form.
   if(!next.sparse) next=next.masterForm||(next.masterForm=FoldSolver.toMasters(next));
-  // Leave an invalid drawing in the editor. Each activation (including reset)
-  // starts with fresh swept bounds, even if the master model was cached.
-  const initial=Float64Array.from(next.initialBeta);
-  const points=FoldSolver.coordinates(next,initial);
-  const nextContact=new FoldContact(next,points);
-  editor.leave();camera.drawPattern=null;finish();
-  model=next;contact=nextContact;
+  model=next;
   document.getElementById("reset").hidden=false;document.getElementById("export").hidden=false;
   editButton.hidden=false;labelDrawingEntry();
   canvas.setAttribute("aria-label",textByLanguage[language].canvas);
   fixedNodes=FoldSolver.supportNodes(model);
   rows=FoldSolver.constraints(model,null);
-  beta=initial;
+  beta=Float64Array.from(model.initialBeta);
   camera.model=model;
-  camera.points=points;
+  camera.points=FoldSolver.coordinates(model,beta);
   camera.reset();
   delete canvas.dataset.cursor;
   showHint();
@@ -132,7 +125,6 @@ function* dragSteps(node,target) {
   for(let retry=0;retry<attempts;retry++) {
     const project=retry<tangentAttempts;
     const scale=cap*stepFactor*(project ? .1**retry : .35**(retry-tangentAttempts));
-    let touching=false;
     try {
       // Check each candidate once, in a buffer separate from the visible mesh.
       // A small normalized residual can still fail the absolute length test.
@@ -148,44 +140,20 @@ function* dragSteps(node,target) {
       const accept=b=>edgeError(b)<=5e-5, valid=b=>edgeError(b)<=1e-4;
       const solution=yield* FoldSolver.correctDrag(input,beta,delta,scale,accept,valid,
         project ? axes : null, retry>0);
-      // Apply the same shape and cursor checks to shortened steps.
-      const usable=(candidate,step)=>{
-        if(!valid(candidate)) return false;
-        const p0=camera.points[node-1], p1=points[node-1];
-        const shift=axis=>camera.scale*((p1[0]-p0[0])*axis[0]+(p1[1]-p0[1])*axis[1]+(p1[2]-p0[2])*axis[2]);
-        if(Math.hypot(dx-shift(axes[0]),dy-shift(axes[1]))>distance+.025) return false;
-        if(!project) return true;
+      if(solution.rejected || !valid(solution.beta)) continue;
+      // Reject corrections that move away from the cursor or jump to a
+      // distant configuration, even if their length residual is small.
+      const p0=camera.points[node-1], p1=points[node-1];
+      const shift=axis=>camera.scale*((p1[0]-p0[0])*axis[0]+(p1[1]-p0[1])*axis[1]+(p1[2]-p0[2])*axis[2]);
+      if(Math.hypot(dx-shift(axes[0]),dy-shift(axes[1]))>distance+.025) continue;
+      if(project) {
         let total=0;
         for(let i=0;i<points.length;i++) {
           const a=points[i],b=camera.points[i];
           total+=(a[0]-b[0])**2+(a[1]-b[1])**2+(a[2]-b[2])**2;
         }
         // Bound the same weighted vertex motion that the predictor penalizes.
-        return total*input.motionWeight<=(1.85*step*length)**2;
-      };
-      if(solution.rejected || !usable(solution.beta,scale)) continue;
-      let candidate=solution.beta, step=scale;
-      let limit=yield* contact.limit(camera.points,points);
-      // Shorten along the solved affine displacement. Interpolation alone
-      // need not preserve lengths, and correction can change the swept path.
-      // Allow one turn subdivision and one contact retreat, never an
-      // alternative point prediction through a contact.
-      while(limit.fraction<1) {
-        if(touching || (!limit.contact && step<scale)) break;
-        touching=limit.contact;
-        if(touching && limit.fraction<.01) break;
-        const fraction=.9*limit.fraction, seed=beta.slice();
-        for(let i=0;i<seed.length;i++) seed[i]+=fraction*(candidate[i]-beta[i]);
-        step*=fraction;
-        const clipped=yield* FoldSolver.correctDragSeed(input,seed,accept,valid,project);
-        candidate=clipped.beta;
-        if(!usable(candidate,step)) break;
-        limit=yield* contact.limit(camera.points,points);
-      }
-      if(touching) showHint("contact");
-      if(limit.fraction!==1) {
-        if(touching) return false;
-        continue;
+        if(total*input.motionWeight>(1.85*scale*length)**2) continue;
       }
       // On a long drag, aim for about eight Gauss-Newton iterations by
       // adjusting the next prediction only. Recover the full step gradually.
@@ -193,15 +161,13 @@ function* dragSteps(node,target) {
         const adjustment=Math.min(1.5,8/solution.iterations);
         drag.stepFactor=Math.max(.25,Math.min(1,stepFactor*adjustment));
       }
-      beta=candidate;
+      beta=solution.beta;
       camera.points=points;
-      if(!touching && hintKind==="contact") showHint(gesture?"drag":"keys",node);
       camera.draw();
       const p=camera.projected[node-1];
       const remaining=Math.hypot(target[0]-p[0],target[1]-p[1]);
       return remaining>.65 && distance-remaining>.035;
     } catch(error) {
-      if(touching) { showHint("contact"); return false; }
       // Retry with a smaller physical increment before keeping the last accepted configuration.
       if(retry===attempts-1) console.debug("LM drag step",error.message);
     }
