@@ -183,7 +183,7 @@ test("cancelling a partial refit cannot leave gaps in the next swept bounds",()=
 
 // Run the actual view, pointer handlers, predictor and corrector. Only the
 // canvas drawing surface and the browser frame clock are simulated.
-function studio(storage) {
+function studio(storage,clockStep=15) {
   const nodes={}, frames=new Map(), noop=()=>{};
   const ctx=new Proxy({},{get:(o,k)=>o[k]??noop});
   function element() {
@@ -191,8 +191,8 @@ function studio(storage) {
     return {
       addEventListener(type,f) { (listeners[type]??=[]).push(f); },
       click() { for (const f of listeners.click||[]) f(); },
-      pointer(type,x,y) {
-        for (const f of listeners[type]||[]) f({button:0,pointerId:1,pointerType:"mouse",clientX:x,clientY:y});
+      pointer(type,x,y,pointerId=1,pointerType="mouse") {
+        for (const f of listeners[type]||[]) f({button:0,pointerId,pointerType,clientX:x,clientY:y});
       },
       clientWidth:1440,clientHeight:900,getBoundingClientRect:()=>({left:0,top:0}),
       dataset:{},style:{},elements:{x:{},y:{}},parentElement:{classList:{add:noop,remove:noop}},
@@ -208,7 +208,7 @@ function studio(storage) {
     "cancelAnimationFrame","matchMedia","location","performance","localStorage",files.map(read).join("\n")+
     "\nreturn {camera,activateModel,correctToward,canvas,editor,solver:FoldSolver,guard:()=>contact,hint:()=>hintKind}")(
       doc,element(),class {observe(){}},f=>{frames.set(++seq,f);return seq;},i=>frames.delete(i),
-      ()=>({matches:false}),{hash:""},{now:()=>time+=15},storage);
+      ()=>({matches:false}),{hash:""},{now:()=>time+=clockStep},storage);
   return {...app,frames,nodes,toggle:nodes["contact-toggle"],
     tick(){const list=[...frames.values()]; frames.clear(); list.forEach(f=>f());}};
 }
@@ -590,4 +590,92 @@ test("cancel a drag while CCD is pending, then safely resume from the last displ
   assert.equal(app.frames.size,0);
   assert.notEqual(camera.points,before);
   assert.ok(camera.points[4][1]<-1 && camera.points[4][1]>before[4][1]);
+});
+
+function checkGuide({nodes,camera},index,x,y) {
+  const line=nodes["drag-line"], tip=nodes["drag-tip"];
+  assert.equal(nodes["drag-guide"].style.visibility,"visible");
+  const coords=(el,...attrs)=>attrs.map(k=>Number(el.getAttribute(k)));
+  assert.deepEqual(coords(line,"x1","y1"),camera.projected[index].slice(0,2));
+  assert.deepEqual(coords(line,"x2","y2"),[x,y]);
+  assert.deepEqual(coords(tip,"cx","cy"),[x,y]);
+}
+
+test("a contact stop tracks the cursor before and after a single-frame solve without repainting the mesh",()=>{
+  const app=studio(undefined,.01), {canvas,camera,nodes}=app, {m,tip}=foldedStrip();
+  app.toggle.click();
+  m.initialView=[0,.2];
+  app.activateModel(m);
+  const start=camera.points, [x,y]=camera.projected[tip];
+  canvas.pointer("pointerdown",x+6,y);
+  const draw=camera.draw.bind(camera);
+  let repaints=0;
+  camera.draw=()=>{repaints++;draw();};
+  for (const dy of [16,32,48]) {
+    canvas.pointer("pointermove",x+6,y+dy);
+    checkGuide(app,tip,x+6,y+dy);
+    assert.deepEqual(camera.target,[x,y+dy]); // Keep the original grab offset for solving.
+    app.tick();
+    assert.equal(app.frames.size,0);
+    assert.equal(app.hint(),"contact");
+    assert.equal(camera.points,start);
+    checkGuide(app,tip,x+6,y+dy);
+  }
+  assert.equal(repaints,0);
+  canvas.pointer("pointermove",x+6,y-24);
+  app.tick();
+  assert.notEqual(camera.points,start);
+  checkGuide(app,tip,x+6,y-24);
+  canvas.pointer("pointerup",x+6,y-24);
+  assert.equal(nodes["drag-guide"].style.visibility,"hidden");
+});
+
+test("fixed vertices show the guide without rotating or solving, including touch and pinch handoff",()=>{
+  const app=studio(), {canvas,camera,nodes}=app, {m}=foldedStrip();
+  m.initialView=[0,.2];
+  app.activateModel(m);
+  const start=camera.points, [x,y]=camera.projected[1], view=[camera.yaw,camera.pitch];
+  const guide=nodes["drag-guide"];
+  canvas.pointer("pointerdown",x,y);
+  canvas.pointer("pointermove",x+45,y-20);
+  canvas.pointer("pointermove",x-60,y,2);
+  checkGuide(app,1,x+45,y-20);
+  assert.equal(app.hint(),"onPanel");
+  assert.equal(camera.target,null);
+  assert.equal(app.frames.size,0);
+  assert.deepEqual([camera.yaw,camera.pitch],view);
+  canvas.pointer("pointermove",x+2,y);
+  assert.equal(guide.style.visibility,"hidden");
+  canvas.pointer("pointermove",x+55,y);
+  checkGuide(app,1,x+55,y);
+  canvas.pointer("lostpointercapture",x+55,y);
+  assert.equal(guide.style.visibility,"hidden");
+  canvas.pointer("pointerdown",x,y,3,"touch");
+  canvas.pointer("pointermove",x,y+40,3,"touch");
+  checkGuide(app,1,x,y+40);
+  canvas.pointer("pointerdown",x+90,y,4,"touch");
+  assert.equal(guide.style.visibility,"hidden");
+  canvas.pointer("pointermove",x+140,y,4,"touch");
+  assert.ok(camera.zoom>1);
+  assert.equal(camera.points,start);
+  assert.equal(guide.style.visibility,"hidden");
+});
+
+test("a stalled solve cannot hold back the latest pointer or restore the guide after release",()=>{
+  const app=studio(), {camera,canvas,nodes}=app;
+  const start=camera.points, [x,y]=camera.projected[4];
+  app.solver.correctDrag=function*(){yield 0;return {rejected:true};};
+  canvas.pointer("pointerdown",x,y);
+  canvas.pointer("pointermove",x+12,y);
+  app.tick();
+  assert.ok(app.frames.size);
+  canvas.pointer("pointermove",x+38,y+21);
+  checkGuide(app,4,x+38,y+21);
+  canvas.pointer("pointerup",x+38,y+21);
+  assert.ok(app.frames.size);
+  assert.equal(nodes["drag-guide"].style.visibility,"hidden");
+  for(let i=0;i<30 && app.frames.size;i++) app.tick();
+  assert.equal(app.frames.size,0);
+  assert.equal(nodes["drag-guide"].style.visibility,"hidden");
+  assert.equal(camera.points,start);
 });

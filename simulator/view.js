@@ -154,13 +154,38 @@ function hiddenNodes(view,projected,surfaces) {
 class FoldView {
   constructor(canvas) {
     this.canvas=canvas;
+    this.guide=document.getElementById("drag-guide");
+    this.guideLine=document.getElementById("drag-line");
+    this.guideTip=document.getElementById("drag-tip");
     this.reset();
     new ResizeObserver(()=>this.draw()).observe(canvas);
   }
   reset() {
     [this.yaw,this.pitch]=this.model?.initialView || [.56,.78];this.zoom=1;
     this.selected=null;this.hovered=null;this.target=null;
+    this.clearGuide();
     this.draw();
+  }
+  // The cursor follows raw pointer events even when a correction stalls or is rejected.
+  moveGuide(node,x,y) {
+    this.dragPointer={node,x,y};
+    this.drawGuide();
+  }
+  clearGuide() {
+    this.dragPointer=null;
+    this.guide.style.visibility="hidden";
+  }
+  drawGuide() {
+    const {node,x,y}=this.dragPointer;
+    const [px,py]=this.projected[node-1];
+    if (Math.hypot(x-px,y-py)<=5) {
+      this.guide.style.visibility="hidden";
+      return;
+    }
+    this.guideLine.setAttribute("x1",px);this.guideLine.setAttribute("y1",py);
+    this.guideLine.setAttribute("x2",x);this.guideLine.setAttribute("y2",y);
+    this.guideTip.setAttribute("cx",x);this.guideTip.setAttribute("cy",y);
+    this.guide.style.visibility="visible";
   }
   pick(x,y,touch=false) {
     let nearest=null, distance=touch?21:13, depth=-Infinity;
@@ -260,14 +285,7 @@ class FoldView {
         ctx.strokeText(label,x+10,y-7);ctx.fillStyle="#395a46";ctx.fillText(label,x+10,y-7);
       }
     });
-    if (this.target && this.selected && this.visible[this.selected-1]) {
-      const [x,y]=projected[this.selected-1], [tx,ty]=this.target;
-      if (Math.hypot(tx-x,ty-y)>5) {
-        ctx.setLineDash([3,4]);ctx.strokeStyle="#a36e49";ctx.lineWidth=1.2;
-        ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(tx,ty);ctx.stroke();ctx.setLineDash([]);
-        circle(tx,ty,2.5,"#ce8856");
-      }
-    }
+    if (this.dragPointer) this.drawGuide();
     // A compact triad uses the exact camera rotation of the mesh.
     const ox=38, oy=h-53, axes=[[1,0,0],[0,1,0],[0,0,1]];
     ctx.font="10px Consolas,monospace";ctx.lineWidth=1.2;

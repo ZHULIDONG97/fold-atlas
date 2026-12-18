@@ -294,8 +294,7 @@ function* dragSteps(node,target) {
 function queueCorrection() {
   if(!frame) frame=requestAnimationFrame(updateDrag);
 }
-// Each frame spends at most a fixed budget on LM steps. A correction that needs longer carries
-// on in the next frame while the view (and the dashed cursor line) keeps redrawing.
+// Resume long LM corrections next frame. Only accepted poses need a mesh redraw.
 const FRAME_BUDGET=12;
 let job=null;
 function updateDrag() {
@@ -313,13 +312,13 @@ function updateDrag() {
     }
     if(performance.now()>end) break;
   }
-  camera.draw();
   queueCorrection();
 }
 function clearDrag() {
   if(frame) cancelAnimationFrame(frame);
   frame=0;job=null;
   gesture=null;camera.selected=null;camera.hovered=null;camera.target=null;
+  camera.clearGuide();
   showHint();delete canvas.dataset.cursor;
 }
 function finish() {
@@ -375,7 +374,8 @@ canvas.addEventListener("pointerdown",e=>{
   const node=camera.pick(x,y,touch);
   canvas.focus({preventScroll:true});
   if(fixedNodes.includes(node)) {
-    gesture={pointer:e.pointerId,fixed:true};
+    gesture={pointer:e.pointerId,fixedNode:node};
+    camera.selected=null;
     camera.hovered=node;showHint(model.fixedFace==null?"fixed":"onPanel",node);canvas.dataset.cursor="fixed";
   } else {
     const p=node?camera.projected[node-1]:[x,y];
@@ -399,8 +399,13 @@ canvas.addEventListener("pointermove",e=>{
     camera.hovered=node;canvas.dataset.cursor=fixedNodes.includes(node)?"fixed":node?"node":"";
     camera.draw();return;
   }
-  if(gesture.pointer!==e.pointerId || gesture.fixed) return;
-  if(gesture.node) {setTarget(x,y);return;}
+  if(gesture.pointer!==e.pointerId) return;
+  const anchor=gesture.fixedNode || gesture.node;
+  if(anchor) {
+    camera.moveGuide(anchor,x,y);
+    if(gesture.node) setTarget(x,y);
+    return;
+  }
   camera.yaw=gesture.yaw+(x-gesture.x)*.008;
   camera.pitch=Math.max(-1.55,Math.min(Math.PI/2,gesture.pitch+(y-gesture.y)*.008));
   camera.draw();
@@ -414,6 +419,7 @@ canvas.addEventListener("pointerup",e=>{
     if(job || gesture.pending) {
       // Finish the last target within the same frame budget as a live drag.
       // The browser releases pointer capture automatically on pointerup.
+      camera.clearGuide();
       touchPoints.delete(e.pointerId);
       gesture.pointer=null;gesture.released=true;
       if(frame) cancelAnimationFrame(frame);
