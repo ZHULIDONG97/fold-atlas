@@ -165,6 +165,17 @@ const FoldContact = (() => {
       (ee ? separated(p,v,b,c,n,half,margin) && separated(p,v,b,d,n,half,margin)
           : separated(p,v,a,b,n,half,margin));
   }
+  // For a sweep starting at time zero, a fixed axis separates the
+  // features if every relative projection clears the gap at both ends.
+  function clearSegment(p,v,i,j,n,hi,margin) {
+    const h=project(p,i,j,n)-margin;
+    return h>0 && h+hi*project(v,i,j,n)>0;
+  }
+  function clearInterval(p,v,ee,a,b,c,d,n,hi,margin) {
+    return clearSegment(p,v,a,c,n,hi,margin) && clearSegment(p,v,a,d,n,hi,margin) &&
+      (ee ? clearSegment(p,v,b,c,n,hi,margin) && clearSegment(p,v,b,d,n,hi,margin)
+          : clearSegment(p,v,a,b,n,hi,margin));
+  }
   // Use the last accepted side of the panel, as in the MATLAB overlap
   // relation. Opposite signs alone are inconclusive outside the finite face.
   // Certify the entire step against this fixed normal, including panel motion.
@@ -392,6 +403,8 @@ const FoldContact = (() => {
       this.radius=floats(n);
       this.sweep=floats(n);
       this.pairs=ints(5*64); this.used=0;
+      this.clearance=floats(64);
+      this.travel=floats(n);
       this.lastHit=null;
       const lengths=model.edges.map(([a,b])=>Math.sqrt(distance2(p,3*a-3,3*b-3))).sort((a,b)=>a-b);
       const scale=lengths[lengths.length>>1];
@@ -452,8 +465,8 @@ const FoldContact = (() => {
       const reach=ee ? Math.max(r[a],r[b])+Math.max(r[c],r[d]) : r[a]+Math.max(r[b],r[c],r[d]);
       const margin=(reach+this.epsilon)*length;
       if (separatedPair(center,this.sweep,ee,a,b,c,d,normal,1,margin)) return;
+      const separation=length>0 ? gap(center,ee,a,b,c,d,normal)/length : 0;
       if (this.initial) {
-        const separation=length>0 ? gap(center,ee,a,b,c,d,normal)/length : 0;
         if (!(separation>this.roundoff*2)) throw Error("overlap");
         // A valid narrow slit must remain mobile.
         if (separation<=this.epsilon) this.epsilon=separation/2;
@@ -461,8 +474,13 @@ const FoldContact = (() => {
       if (this.used===this.pairs.length) {
         const bigger=ints(this.pairs.length*2);
         bigger.set(this.pairs); this.pairs=bigger;
+        const more=floats(this.clearance.length*2);
+        more.set(this.clearance); this.clearance=more;
       }
       const t=this.pairs, i=this.used;
+      // The gap of all vertices on any unit axis is a lower bound
+      // on the distance, including when the closest features change.
+      this.clearance[i/5]=separation-this.roundoff;
       t[i]=ee; t[i+1]=a; t[i+2]=b; t[i+3]=c; t[i+4]=d;
       this.used+=5;
     }
@@ -479,7 +497,10 @@ const FoldContact = (() => {
       for (let i=0; i<this.used; i+=5) {
         if (i && i%81920===0) yield 0;
         if (dirty[pairs[i+1]] || dirty[pairs[i+2]] || dirty[pairs[i+3]] || dirty[pairs[i+4]]) continue;
-        if (w!==i) for (let k=0; k<5; k++) pairs[w+k]=pairs[i+k];
+        if (w!==i) {
+          for (let k=0; k<5; k++) pairs[w+k]=pairs[i+k];
+          this.clearance[w/5]=this.clearance[i/5];
+        }
         w+=5;
       }
       this.used=w;
@@ -526,16 +547,50 @@ const FoldContact = (() => {
     // single scan can span several work slices even before subdivision.
     get longScan() { return this.used>5*scanBudget; }
 
-    *scan(begin,fraction,anyHit) {
+    *scan(begin,fraction,anyHit,extras) {
       const {start,velocity,normal}=this;
       let budget=scanBudget;
-      const pairs=this.pairs;
+      const {pairs,clearance,travel,center}=this;
+      // Norm is convex along a segment. The larger endpoint travel bounds
+      // every intermediate vertex and, by convexity, every point of a
+      // feature. Only build this buffer for a sufficiently dense list.
+      const dense=this.used-begin>start.length, end=extras ? Math.min(1,2*fraction) : fraction;
+      const pad=this.roundoff+this.epsilon;
+      if (dense) for (let i=0; i<start.length; i+=3) {
+        const x=start[i]-center[i], y=start[i+1]-center[i+1], z=start[i+2]-center[i+2];
+        travel[i]=Math.sqrt(Math.max(squared(x,y,z),
+          squared(x+end*velocity[i],y+end*velocity[i+1],z+end*velocity[i+2])));
+      }
       for (let i=begin; i<this.used; i+=5) {
         const ee=pairs[i], a=pairs[i+1], b=pairs[i+2], c=pairs[i+3], d=pairs[i+4];
         if (--budget<=0) { budget=scanBudget; yield 0; }
+        if (dense) {
+          const movement=ee ? Math.max(travel[a],travel[b])+Math.max(travel[c],travel[d])
+            : travel[a]+Math.max(travel[b],travel[c],travel[d]);
+          if (movement+this.epsilon<clearance[i/5]) continue;
+        }
         if (!ee && sameSide(start,velocity,a,b,c,d,normal,this.epsilon)) continue;
+        // A single test can clear the prefix and the extra interval.
+        if (dense && extras) {
+          const length=axis(start,ee,a,b,c,d,normal);
+          const until=Math.min(1,2*fraction);
+          const margin=length*pad;
+          if (length>pad && clearInterval(start,velocity,ee,a,b,c,d,normal,until,margin)) continue;
+        }
         this.remaining=512;
         const hit=firstHit(this,ee,a,b,c,d,0,fraction,impactDepth);
+        if (extras && extras.hits.length<extras.max) {
+          // Hints after an earlier hit must never change the first-hit
+          // interval. Only probe an additional interval if the prefix was clear.
+          let time=hit;
+          const until=Math.min(1,2*fraction);
+          if (hit===1 && fraction<1) {
+            budget-=2*(512-this.remaining);
+            this.remaining=512;
+            time=firstHit(this,ee,a,b,c,d,fraction,until,impactDepth);
+          }
+          if (time<1) extras.hits.push({fraction:time,feature:[ee,a,b,c,d]});
+        }
         if (hit<fraction) {
           fraction=hit;
           this.lastHit=[ee,a,b,c,d];
@@ -563,8 +618,41 @@ const FoldContact = (() => {
       // Convert the detector's fixed-panel frame back to world coordinates.
       const normal=frame ? n.map((_,i)=>frame[i]*n[0]+frame[i+3]*n[1]+frame[i+6]*n[2]) : n;
       const room=Math.max(0,length-fraction*speed-this.epsilon);
-      result.plane={vertices:ids.map(i=>i/3),weights,normal,room};
+      result.plane={vertices:ids.map(i=>i/3),weights,normal,room,feature};
       return result;
+    }
+
+    // Two stationary layers cannot appear in the picked part's sweep.
+    // Build a bounded list of nearby independent parts on first contact.
+    // Probe each candidate against the new prediction before using it.
+    *neighbours(from,parts,limit) {
+      const {pairs,start,normal}=this, near=[];
+      flatten(from,start);
+      for (let i=0; i<this.used; i+=5) {
+        if (i && i%(5*scanBudget)===0) yield 0;
+        const ee=pairs[i], a=pairs[i+1], b=pairs[i+2], c=pairs[i+3], d=pairs[i+4];
+        const left=parts[a/3] || (ee && parts[b/3]);
+        const right=parts[c/3] || parts[d/3] || (!ee && parts[b/3]);
+        if (!left || !right || left===right) continue;
+        if (axis(start,ee,a,b,c,d,normal)>3*this.epsilon) continue;
+        near.push({left,right,feature:[ee,a,b,c,d]});
+        if (near.length>=limit) break;
+      }
+      return near;
+    }
+
+    // Probe the outer boundary of the receiving parts. Use the actual
+    // corrected sweep for new contacts involving the picked part, since
+    // extrapolating those can spuriously recruit a layer behind the pick.
+    nextNeighbour(from,to,near,group) {
+      const reached=part=>part===group.other || group.members?.includes(part);
+      let next=null;
+      for (const {left,right,feature} of near) {
+        if (left===group.driver || right===group.driver || reached(left)===reached(right)) continue;
+        const hit=this.probe(from,to,feature);
+        if (hit?.plane && (!next || hit.fraction<next.fraction)) next=hit;
+      }
+      return next;
     }
 
     // Retest a single feature from the last displayed step on the new
@@ -579,6 +667,26 @@ const FoldContact = (() => {
           velocity[k+t]=b[t]-a[t];
         }
       }
+      // A pair of fixed barycentric points moves along a line. Its first
+      // entry into the tolerance ball witnesses a potential impact without
+      // subdividing the entire interval. Only a hint, never used by limit.
+      const [ee,a,b,c,d]=feature, w=this.witness ??= floats(4), n=this.normal;
+      const distance=axis(start,ee,a,b,c,d,n,w);
+      if (distance>this.epsilon && distance<=2*this.epsilon) {
+        const component=k=>w[1]*(velocity[b+k]-velocity[a+k])+w[2]*(velocity[c+k]-velocity[a+k])+
+          w[3]*(velocity[d+k]-velocity[a+k]);
+        const x=component(0), y=component(1), z=component(2);
+        const closing=-(n[0]*x+n[1]*y+n[2]*z);
+        const room=(distance-this.epsilon)*(distance+this.epsilon);
+        const disc=closing*closing-room*squared(x,y,z);
+        if (closing>0 && disc>=0) {
+          const t=room/(closing+Math.sqrt(disc));
+          if (t<.25) {
+            const hit=this.impact(t,feature,null);
+            if (hit.plane) return hit;
+          }
+        }
+      }
       this.coupled=true;
       this.endNormal ??= floats(3);
       this.remaining=512;
@@ -588,7 +696,7 @@ const FoldContact = (() => {
 
     // For a slide trial, any obstruction rejects the entire step. In this
     // mode only a result of 1 certifies motion, never a partial fraction.
-    *limit(from,to,anyHit=false,coupled=false) {
+    *limit(from,to,anyHit=false,coupled=false,batch=0) {
       this.coupled=coupled;
       if (coupled) this.endNormal ??= floats(3);
       const {start,velocity,mesh}=this;
@@ -618,13 +726,25 @@ const FoldContact = (() => {
       // Cached pairs can already limit this trial. Then only the prefix
       // before that hit needs new swept bounds. Always search that prefix
       // for earlier contacts, including those across independent partitions.
-      if (this.ready && this.used) fraction=yield* this.scan(0,fraction,anyHit);
+      const extras=batch>0 && !anyHit ? {max:batch,hits:[]} : null;
+      if (this.ready && this.used) fraction=yield* this.scan(0,fraction,anyHit,extras);
       if (anyHit && fraction<1) return this.impact(fraction);
       if (fraction>0 && this.refresh(fraction)) {
         const begin=yield* this.rebuild();
-        fraction=yield* this.scan(begin,fraction,anyHit);
+        fraction=yield* this.scan(begin,fraction,anyHit,extras);
       }
-      return fraction<1 ? this.impact(fraction) : {fraction,contact:false};
+      if (fraction===1) return {fraction,contact:false};
+      const first=this.impact(fraction);
+      if (extras) {
+        // A response to the first impact can make later hits disappear.
+        // Keep a short time window and defer constructing the planes until
+        // after we know which features actually fall in it.
+        first.more=extras.hits.filter(h=>h.fraction<=2*fraction &&
+          !h.feature.every((id,i)=>id===first.feature[i]))
+          .sort((a,b)=>a.fraction-b.fraction)
+          .map(h=>this.impact(h.fraction,h.feature).plane).filter(Boolean);
+      }
+      return first;
     }
   };
 })();

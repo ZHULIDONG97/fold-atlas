@@ -165,6 +165,33 @@ test("concave panels, collinear boundary points and junctions retain the folded 
   }
 });
 
+test("gathering more contacts preserves the first hit through repeated refits",()=>{
+  const vertices=[], faces=[], edges=[];
+  for(let j=0;j<8;j++) {
+    const a=vertices.length+1;
+    vertices.push(...shift(chip,.02*j,0,.025*j));
+    faces.push([a,a+1,a+2,a+3]);
+    edges.push([a,a+1],[a+1,a+2],[a+2,a+3],[a+3,a]);
+  }
+  const m={vertices,faces,edges}, regular=new FoldContact(m,vertices), grouped=new FoldContact(m,vertices);
+  // Exercise a growing candidate list and force the reference through
+  // the narrow phase even on pairs the clearance bound could exclude.
+  assert.ok(grouped.used>64*5);
+  let extra=false, collisions=0;
+  for(let k=1;k<=30;k++) {
+    const to=vertices.map(([x,y,z],i)=>[x+((i>>2)===3 ? .15*Math.sin(k) : 0),y,
+      z+((i>>2)%2===0 ? .03+.002*Math.cos(k+i/4) : 0)]);
+    regular.clearance.fill(0);
+    const a=finish(regular.limit(vertices,to,false,true));
+    const b=finish(grouped.limit(vertices,to,false,true,64));
+    assert.equal(a.fraction,b.fraction);
+    if(a.contact) collisions++;
+    if(b.more?.length) extra=true;
+  }
+  assert.ok(collisions>0 && extra);
+  assert.equal(finish(grouped.limit(vertices,shift(vertices,.01,.01,0),false,true,64)).fraction,1);
+});
+
 test("cancelling a partial refit cannot leave gaps in the next swept bounds",()=>{
   const mesh=models.cloth, n=mesh.vertices.length;
   const m={faces:mesh.faces.concat([[n+1,n+2,n+3,n+4]]),
@@ -908,6 +935,45 @@ function foldedFan({triangulate=false,elevations,strips=0,length=triangulate?1.1
   return {m,tips:tips.map(([x,y])=>m.vertices.findIndex(([u,v])=>Math.hypot(x-u,y-v)<1e-8))};
 }
 
+test("redundant normals allow an older binding row to leave the active set",()=>{
+  const {m,tip}=foldedStrip(22), beta=m.initialBeta, rows=S.constraints(m,null);
+  const input=S.dragInput(m,rows,tip+1), start=S.coordinates(m,beta);
+  const predict=S.slidePredictor(input,beta,[-.05,0,-.05],1,[[1,0,0],[0,0,-1]],false);
+  const bound=(x,z,room)=>({vertices:[tip,0],weights:[1,-1],normal:[x,0,z],room});
+  assert.ok(predict(bound(1,0,.01)));
+  const corner=predict(bound(0,1,.01));
+  const initial=S.coordinates(m,corner);
+  for(const k of [0,2]) assert.ok(initial[tip][k]<start[tip][k]-.008);
+  // A diagonal cut is dependent on x and z. It is tighter than the
+  // previous corner, so imposing all three as equalities is impossible.
+  const d=Math.SQRT1_2;
+  const clipped=predict(bound(d,d,0));
+  assert.ok(clipped);
+  const after=S.coordinates(m,clipped);
+  const dx=after[tip][0]-start[tip][0], dz=after[tip][2]-start[tip][2];
+  assert.ok(dx>=-.009000001 && dz>=-.009000001 && Math.abs(dx+dz)<1e-8);
+  assert.deepEqual(after[0],start[0]);
+});
+
+test("factoring just one independent partition gives the same step as the full factor",()=>{
+  const {m,tips}=foldedFan({strips:15});
+  const rows=S.constraints(m,null), beta=m.initialBeta, axes=[[1,0,0],[0,0,-1]];
+  function move(tip,all) {
+    const input=S.dragInput(m,rows,tip+1);
+    assert.ok(input.system.columns.length<rows.factor.order.length);
+    if(all) input.system={...input.system,columns:null};
+    const ok=b=>S.edgeError(m,S.coordinates(m,b))<=1e-4;
+    return finish(S.correctDrag(input,beta,[.003,0,-.022],1,null,ok,axes)).beta;
+  }
+  for (const k of [1,0,2,3,0]) {
+    const expected=move(tips[k],true);
+    const actual=move(tips[k],false);
+    // +0 and -0 describe the same displacement on idle axes.
+    assert.ok(actual.every((value,i)=>value===expected[i]));
+    assert.notDeepEqual(actual,beta);
+  }
+});
+
 test("pressing a middle layer moves only the layers below it, and only with contact on",()=>{
   const app=studio(), {camera}=app, {m,tips}=foldedFan();
   const tip=tips[1];
@@ -983,15 +1049,94 @@ for(const n of [6,8]) test(n+" triangulated layers transmit pressure through mul
   assert.ok(predictors.some(p=>p.count>(n===6 ? 5 : 12)));
 });
 
-test("exhausting the normal budget leaves a dense stack safe and still allows separation",()=>{
+test("a cold eight-layer push corrects the group once and sweeps both trial and result",()=>{
   const app=contactStudio(), {camera}=app;
-  const {m,tips}=foldedFan({triangulate:true,length:1.014/Math.cos(.065),half:.013/Math.tan(Math.PI/14),
+  const {m,tips}=foldedFan({length:1.053,half:.09,
+    elevations:[9.5,8.8264804,8.1991627,7.6151581,7.0717019,6.5661609,6.0960365,5.6589651]});
+  app.activateModel(m);
+  const guard=app.guard(), limit=guard.limit, correct=app.solver.correctDragSeed;
+  const before=camera.points, [x,y]=camera.projected[tips[0]];
+  let sweeps=0;
+  const sizes=[];
+  guard.limit=function*(...args) {sweeps++;return yield* limit.apply(this,args);};
+  app.solver.correctDragSeed=function*(input,...args) {
+    sizes.push(input.members?.length || 1);
+    return yield* correct(input,...args);
+  };
+  app.correctToward(tips[0]+1,[x-1,y+4]);
+  assert.equal(app.hint(),"push");
+  assert.deepEqual(sizes,[8]);
+  assert.equal(sweeps,2);
+  for(const tip of tips) assert.ok(camera.points[tip][2]<before[tip][2]-.001);
+  assert.equal(finish(new FoldContact(m,before).limit(before,camera.points,false,true)).fraction,1);
+});
+
+function denseFan() {
+  return foldedFan({triangulate:true,length:1.014/Math.cos(.065),half:.013/Math.tan(Math.PI/14),
     elevations:[3.7242257,3.6278933,3.5340136,3.4425253,3.3533682,3.2664839,3.181815,
       3.099306,3.0189023,2.9405508,2.8641998,2.7897986,2.717298,2.6466498]});
+}
+
+test("simultaneous impacts are resolved together across fourteen triangulated layers",()=>{
+  const app=contactStudio(), {camera}=app, {m,tips}=denseFan();
+  app.activateModel(m);
+  const before=camera.points, [x,y]=camera.projected[tips[0]], predict=app.solver.slidePredictor;
+  const correct=app.solver.correctDragSeed;
+  let trial, corrections=0;
+  app.solver.slidePredictor=(...args)=>trial=predict(...args);
+  app.solver.correctDragSeed=function*(...args) {corrections++;return yield* correct(...args);};
+  app.correctToward(tips[0]+1,[x-.24,y+1.6]);
+  assert.equal(app.hint(),"push");
+  assert.ok(trial.count>24 && trial.count<=trial.limit);
+  assert.ok(corrections<=3);
+  const pressed=camera.points;
+  for(const tip of tips) assert.ok(pressed[tip][2]<before[tip][2]-.001);
+  assert.ok(S.edgeError(m,pressed)<=1e-4);
+  assert.equal(finish(new FoldContact(m,before).limit(before,pressed,false,true)).fraction,1);
+  app.correctToward(tips[0]+1,[x+.24,y-1.6]);
+  assert.ok(camera.points[tips[0]][2]>pressed[tips[0]][2]+.001);
+  for(const k of tips.slice(1)) assert.deepEqual(camera.points[k],pressed[k]);
+});
+
+for(const driver of [5,11]) test("dragging layer "+(driver+1)+" pushes only the layers below it",()=>{
+  const app=studio(undefined,.001), {camera,canvas}=app, {m,tips}=denseFan();
+  const tip=tips[driver]+1;
+  m.initialView=[-2*Math.PI*driver/tips.length,.3];
+  app.toggle.click();
+  app.activateModel(m);
+  const start=camera.points, [x,y]=camera.projected[tip], reference=new FoldContact(m,start);
+  // Several projected vertices overlap. Target the middle hinge explicitly.
+  camera.pick=()=>tip+1;
+  canvas.pointer("pointerdown",x,y);
+  for(let j=1;j<=5;j++) {
+    const before=camera.points;
+    canvas.pointer("pointermove",x,y+1.6*j);
+    for(let k=0;k<50 && app.frames.size;k++) app.tick();
+    assert.equal(app.frames.size,0);
+    assert.equal(app.hint(),"push");
+    assert.ok(camera.points[tip][2]<before[tip][2]);
+    assert.ok(camera.points[tips.at(-1)][2]<before[tips.at(-1)][2]);
+    for(const k of tips.slice(0,driver)) {
+      assert.deepEqual(camera.points[k],start[k]);
+      assert.deepEqual(camera.points[k+1],start[k+1]);
+    }
+    assert.ok(S.edgeError(m,camera.points)<=1e-4);
+    assert.equal(finish(reference.limit(before,camera.points,false,true)).fraction,1);
+  }
+  canvas.pointer("pointerup",x,y+8);
+});
+
+test("exhausting the normal budget leaves a dense stack safe and still allows separation",()=>{
+  const app=contactStudio(), {camera}=app, {m,tips}=denseFan();
   app.activateModel(m);
   const before=camera.points, [x,y]=camera.projected[tips[0]], predict=app.solver.slidePredictor;
   let trial;
-  app.solver.slidePredictor=(...args)=>trial=predict(...args);
+  app.solver.slidePredictor=(...args)=>{
+    trial=predict(...args);
+    trial.limit=12; // Exercise the cap with the same geometry as the successful case.
+    return trial;
+  };
+
   app.correctToward(tips[0]+1,[x-.24,y+1.6]);
   assert.equal(trial.count,trial.limit);
   assert.equal(trial.limit,12);

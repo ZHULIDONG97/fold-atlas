@@ -100,7 +100,8 @@ const FoldSolver = (() => {
     // original LM stopping criteria, even when only one part is active.
     const exact = model.exactHessian ?? n <= 60;
     const modal = !!model.dense && exact;
-    const rows = {sparse: true, count, u, p, n, scale, factor: model.factorPattern, exact, vertexScale: 1e-4,
+    const restLengths = Float64Array.from(model.edges, ([a,b]) => edgeLength(model.vertices[a-1],model.vertices[b-1]));
+    const rows = {sparse: true, restLengths, count, u, p, n, scale, factor: model.factorPattern, exact, vertexScale: 1e-4,
       muFloor: model.muFloor ?? (model.dof || !exact ? 0 : 0.05),
       modal, residualLimit: modal ? 1e-8*Math.sqrt(count)*scale : null};
     if (rows.factor.disconnected) rows.parts = dragParts(model, rows);
@@ -141,7 +142,14 @@ const FoldSolver = (() => {
       if (!groups.has(id)) groups.set(id, {...rows, indices: [], count: 0, scale: 1});
       return groups.get(id);
     });
+    rows.partCount = groups.size;
     if (groups.size < 2) return null;
+    // There are no off-diagonal factor blocks across independent parts.
+    // Keep the symbolic column order inside each part. A union can just
+    // concatenate its columns. Only the contact tangent spans all parts.
+    const {order}=rows.factor;
+    for (const part of groups.values()) part.columns=[];
+    for (let j=0; j<order.length; j++) parts[model.masterVertex[order[j]]].columns.push(j);
     // A previous drag may have left a small residual on a different part.
     // Keep it completely out of this solve so that part stays bit-for-bit still.
     const {p} = rows;
@@ -234,12 +242,12 @@ const FoldSolver = (() => {
       // tangent once even if later hits introduce more blocks. Only the
       // picked point and reached contact rows put anything on the RHS.
       const tangent = sliding && input.parts ? input.rows : system;
-      const {hessian} = sparse.evaluate(tangent, beta, beta, 0, true, false);
+      const {hessian} = sparse.evaluate(tangent, beta);
       tau = 1e-6*system.vertexScale;
       // A new blocking feature may appear after Newton overwrites its own
       // factor. Keep one separate tangent factor only during contact drags.
       const buffer = sliding ? (input.slideFactor ??= vector(9*factor.size)) : null;
-      l = sparse.cholesky(hessian, tau, n, system, buffer);
+      l = sparse.cholesky(hessian, tau, n, tangent, buffer);
       if (!l) return null;
     }
     const rhs = vector(n), {index, coef} = picked;
@@ -266,9 +274,10 @@ const FoldSolver = (() => {
     if (!sliding) return {seed};
     // With M = τ (JᵀJ + τG)⁻¹ the inverse point objective is
     // P = M - Y (CY + ηI)⁻¹ Yᵀ. Only solve for a newly blocking row.
-    function responseToContact(row) {
+    function responseToContact(row, group) {
       for (let i = 0; i < n; i++) rhs[i] = -tau*row[i];
-      const z = sparse.solve(l, rhs, system);
+      // The contact row has no entries outside the participating blocks.
+      const z = sparse.solve(l, rhs, group);
       const r = dot(row,x), s = dot(row,y);
       const px = (c*r-b*s)/det, py = (a*s-b*r)/det;
       for (let i = 0; i < n; i++) z[i] -= px*x[i]+py*y[i];
@@ -277,67 +286,117 @@ const FoldSolver = (() => {
     return {seed, responseToContact};
   }
 
-  // Solve A d >= b in the same tangent metric as the point prediction.
-  // A moving stack usually compresses every link. Try that set first.
-  function projectContacts(seed, distance, contacts) {
-    // The common two-panel drag only needs a scalar unilateral solve.
-    if (contacts.length === 1) {
-      const {motion,bound,gram,response} = contacts[0], gap = motion-bound;
-      if (gap >= 0) return seed.slice();
-      const lambda = -gap/gram[0];
-      if (!(lambda > 0 && Number.isFinite(lambda))) return null;
-      const result = seed.slice();
-      for (let i = 0; i < result.length; i++) result[i] += lambda*response[i];
+  // Solve the dual projection with nonnegative multipliers. The Gram
+  // matrix is only semidefinite when multiple features describe one contact.
+  // Keep a Cholesky factor for the independent active rows. A new inequality
+  // only needs one more column unless it displaces an older one.
+  function projectContacts(seed, distance, contacts, cache={}) {
+    const m=contacts.length;
+    if (m===1) {
+      const c=contacts[0], miss=c.bound-c.motion;
+      const lambda=miss>0 ? miss/c.gram[0] : 0;
+      if (!Number.isFinite(miss) || !Number.isFinite(lambda) || lambda<0) return null;
+      c.lambda=lambda;
+      const result=seed.slice();
+      if (lambda) for (let i=0;i<result.length;i++) result[i]+=lambda*c.response[i];
       return result;
     }
-    const m = contacts.length, deficit = contacts.map(c => c.bound-c.motion);
-    const tol = 1e-10*Math.max(distance,norm(deficit));
-    const gram = (i,j) => i>=j ? contacts[i].gram[j] : contacts[j].gram[i];
-    const full = (1<<m)-1;
-    // Keep the exhaustive fallback for small sets. For more rows, drop a
-    // tensile contact or add the most violated constraint at each pivot.
-    // Cap the work and reject unresolved systems rather than trying 2^m sets.
-    const small = m<=4, budget = small ? full+1 : 2*m+2;
-    let mask = full, visited;
-    for (let trial = 0; trial < budget; trial++) {
-      if (small && trial) mask = trial-1;
-      if (!small && trial) {
-        if (mask===full || visited?.includes(mask)) return null;
-        (visited ??= []).push(mask);
+    // This workspace lives for one prediction, never across pointer steps.
+    if (!cache.work || cache.work.capacity<m) {
+      const n=m<=8 ? 8 : cache.limit || m;
+      cache.work={capacity:n,active:[],lambda:vector(n),rhs:vector(n),
+        column:vector(n),lower:vector(n*n),solved:0};
+    }
+    const work=cache.work;
+    const {active,lambda,column,lower,rhs,capacity:n}=work;
+    const gram=(i,j)=>i>=j ? contacts[i].gram[j] : contacts[j].gram[i];
+    let size=0;
+    for (let i=0;i<m;i++) {
+      const d=contacts[i].bound-contacts[i].motion;
+      if (!Number.isFinite(d)) return null;
+      if (i<work.solved && d!==rhs[i]) {
+        // A nonlinear correction changed a previous contact bound.
+        active.length=0;
+        lambda.fill(0);
+        work.solved=0;
       }
-      const active = [];
-      for (let i = 0; i < m; i++) if (mask & (1<<i)) active.push(i);
-      const k = active.length, matrix = vector(k*k);
-      for (let i = 0; i < k; i++) for (let j = 0; j <= i; j++)
-        matrix[i*k+j] = gram(active[i],active[j]);
-      const l = cholesky(matrix, 0, k);
-      if (!l) {
-        // Redundant normals can make the full set singular. Rebuild the
-        // active set from the actually violated rows.
-        mask = 0;
-        continue;
+      rhs[i]=d;
+      size+=d*d;
+    }
+    const tol=1e-10*Math.max(distance,Math.sqrt(size));
+    function missing(i) {
+      let t=rhs[i];
+      for (let j=0;j<active.length;j++) t-=gram(i,active[j])*lambda[active[j]];
+      return t;
+    }
+    function append(i,k) {
+      const offset=k*n;
+      let pivot=gram(i,i);
+      for (let j=0;j<k;j++) {
+        let t=gram(i,active[j]);
+        for (let h=0;h<j;h++) t-=lower[offset+h]*lower[j*n+h];
+        const x=lower[offset+j]=t/lower[j*n+j];
+        pivot-=x*x;
       }
-      const lambda = newtonStep(l, active.map(i => -deficit[i]));
-      let drop = -1;
-      for (let j = 0; j < k; j++) {
-        if (!Number.isFinite(lambda[j])) return null;
-        if (lambda[j] < 0 && (drop < 0 || lambda[j] < lambda[drop])) drop = j;
+      if (!(pivot>64*Number.EPSILON*m*gram(i,i))) return 0;
+      lower[offset+k]=Math.sqrt(pivot);
+      return pivot;
+    }
+
+    // Increase the multiplier of a violated row until its gap closes or
+    // another multiplier hits zero. In the latter case drop that row,
+    // refactor just the suffix, and keep working on the same inequality.
+    // Bound the work even for nearly dependent rows. The caller can
+    // still take a checked shorter step if a pivot fails or time runs out.
+    let target=-1;
+    for (let trial=0;trial<4*m+4;trial++) {
+      if (target<0) {
+        let worst=tol;
+        for (let i=0;i<m;i++) {
+          if (lambda[i]>0) continue;
+          const miss=missing(i);
+          if (!Number.isFinite(miss)) return null;
+          if (miss>worst) {worst=miss;target=i;}
+        }
+        if (target<0) {
+          const result=seed.slice();
+          for (let i=0;i<m;i++) {
+            const c=contacts[i], gain=lambda[i];
+            c.lambda=gain;
+            if (!Number.isFinite(gain)) return null;
+            if (gain===0) continue;
+            if (!(Math.abs(missing(i))<=tol)) return null;
+            for (let j=0;j<result.length;j++) result[j]+=gain*c.response[j];
+          }
+          work.solved=m;
+          return result;
+        }
       }
-      if (drop >= 0) { mask &= ~(1<<active[drop]); continue; }
-      let enter = -1, worst = -tol;
-      for (let i = 0; i < m; i++) {
-        let slack = -deficit[i];
-        for (let j = 0; j < k; j++) slack += gram(i,active[j])*lambda[j];
-        if (!Number.isFinite(slack)) return null;
-        if (slack < worst) { worst = slack; enter = i; }
+      const k=active.length;
+      if (k>=m || active.includes(target)) return null;
+      const pivot=append(target,k);
+      const miss=missing(target)-lambda[target]*gram(target,target);
+      let step=pivot ? Math.max(0,miss)/pivot : Infinity, drop=-1;
+      for (let j=k-1;j>=0;j--) {
+        let t=lower[k*n+j];
+        for (let h=j+1;h<k;h++) t-=lower[h*n+j]*column[h];
+        const x=column[j]=t/lower[j*n+j];
+        if (x>0 && lambda[active[j]]/x<step) {
+          step=lambda[active[j]]/x;
+          drop=j;
+        }
       }
-      if (enter >= 0) { mask |= 1<<enter; continue; }
-      const result = seed.slice();
-      for (let j = 0; j < k; j++) {
-        const z = contacts[active[j]].response;
-        for (let i = 0; i < result.length; i++) result[i] += lambda[j]*z[i];
+      if (!Number.isFinite(step)) return null;
+      lambda[target]+=step;
+      for (let j=0;j<k;j++) lambda[active[j]]=Math.max(0,lambda[active[j]]-step*column[j]);
+      if (drop<0) {
+        active.push(target);
+        target=-1;
+      } else {
+        lambda[active[drop]]=0;
+        active.splice(drop,1);
+        for (let i=drop;i<active.length;i++) if (!append(active[i],i)) return null;
       }
-      return result;
     }
     return null;
   }
@@ -346,7 +405,7 @@ const FoldSolver = (() => {
     return part === (input.driver || input.system) || part === input.other || input.members?.includes(part);
   }
 
-  // Expand the correction one independent part at a time. A fresh contact
+  // Collect independent parts for a joint correction. A fresh contact
   // must connect it to the picked part or to a part already being pushed.
   // Cache the index lists, never the pressures or the set active next step.
   function contactInput(input, plane, epsilon) {
@@ -363,6 +422,7 @@ const FoldSolver = (() => {
     if (!other || !driven) return input;
     if (input.pair?.other === other) return input.pair;
     const joined = {...system, indices:system.indices.concat(other.indices),
+      columns:system.columns.concat(other.columns),
       count:system.count+other.count, scale:Math.max(system.scale,other.scale),
       vertexScale:Math.max(system.vertexScale,other.vertexScale)};
     const driver = input.driver || system;
@@ -410,15 +470,17 @@ const FoldSolver = (() => {
   function slidePredictor(input, beta, delta, scale, axes, retry) {
     const prediction = tangentPrediction(input, beta, delta, scale, axes, retry, true);
     if (!prediction) return null;
-    const contacts = [], d = difference(prediction.seed,beta);
+    // Keep large sheets on the smaller budget. Only compact models with
+    // at least three independent parts need the wider contact graph.
+    const stack=!!input.other && input.rows.partCount>2 && input.system.n<=3*48;
+    const limit=stack ? 64 : input.system.n<=3*24 ? 24 : 12;
+    const contacts=[], cache={limit}, d=difference(prediction.seed,beta);
     let previous = null, distance;
-    const predict = (plane, corrected, fraction = 1, active = input, estimate = 0) => {
-      const mapped = contactRow(active, plane);
+    const add = (plane, drift, fraction, active, estimate, primary, mapped=contactRow(active,plane)) => {
       if (!mapped) return null;
       const {row, magnitude} = mapped;
       // Retain a tenth of the available gap. If nonlinear length correction
       // closed it, account for that drift on the next trial.
-      const drift = corrected ? difference(previous,corrected) : null;
       let loss = drift ? Math.max(0,dot(row,drift)) : 0;
       // Only a freshly confirmed feature can supply an estimate. Limit it
       // to an eighth of the current approach, and to zero on separation.
@@ -436,7 +498,7 @@ const FoldSolver = (() => {
       const margin = value => value > 0 && active.members ? value/fraction : value;
       const bound = margin(base + (active.members || estimate ? 1.35 : 1.1)*loss);
       const match = contacts.find(c => dot(c.row,row) > 1-1e-8);
-      if (active.members && drift) {
+      if (primary && active.members && drift) {
         // The same length correction can close several gaps in a stack.
         // Account for all of them together instead of waiting for one
         // failed corrected sweep per layer.
@@ -450,24 +512,86 @@ const FoldSolver = (() => {
         if (contacts.length >= predict.limit) return null;
         // Only the new row of the symmetric contact matrix is missing.
         // All previous responses used the same tangent factor and seed.
-        const response = prediction.responseToContact(row);
+        const response = prediction.responseToContact(row,active.system);
         const gram = contacts.map(c => dot(row,c.response));
         gram.push(dot(row,response));
-        contacts.push({row, magnitude, base, bound, response, gram, motion:dot(row,d)});
+        contacts.push({row, magnitude, base, bound, response, gram, motion:dot(row,d),plane});
         predict.count = contacts.length;
       }
-      if (contacts.length > 1) distance ??= norm(d);
-      previous = projectContacts(prediction.seed, distance, contacts);
+      return true;
+    };
+    const solve=()=>{
+      if (contacts.length>1) distance ??= norm(d);
+      return projectContacts(prediction.seed,distance,contacts,cache);
+    };
+    const predict=(plane,corrected,fraction=1,active=input,estimate=0,more=null)=>{
+      const drift=corrected ? difference(previous,corrected) : null;
+      if (!add(plane,drift,fraction,active,estimate,true)) return null;
+      previous=solve();
+      // Further contacts found in that same sweep are provisional. Only
+      // add a row if the updated motion still closes the available gap.
+      // A new independent part always needs its own verified blocking hit.
+      if (more && drift) for (const extra of more) {
+        if (!previous || contacts.length>=predict.limit) break;
+        if (extra.vertices.some(i=>active.parts[i] && !included(active,active.parts[i]))) continue;
+        const mapped=contactRow(active,extra);
+        if (!mapped) continue;
+        let closing=0;
+        for (let k=0;k<previous.length;k++)
+          closing+=mapped.row[k]*(fraction*(beta[k]-previous[k])+drift[k]);
+        if (closing*mapped.magnitude<=extra.room) continue;
+        if (add(extra,drift,fraction,active,0,false,mapped)) previous=solve();
+      }
       if (previous && fraction<1) {
-        for (let i = 0; i < previous.length; i++) previous[i] = beta[i]+fraction*(previous[i]-beta[i]);
+        for (let i=0;i<previous.length;i++) previous[i]=beta[i]+fraction*(previous[i]-beta[i]);
       }
       return previous;
     };
-    // A normal needs one more solve on the tangent factor. At most 24
-    // master points can afford a wider active set for triangulated stacks.
-    // Keep either limit below the sign bit of the active-set mask.
-    predict.limit = input.system.n <= 3*24 ? 24 : 12;
-    predict.count = 0;
+    predict.stack=stack;
+    predict.limit=limit;
+    predict.count=0;
+    predict.features=()=>contacts.map(c=>c.plane.feature);
+    // Several contacts may share the load after the geometry is corrected.
+    // Require a directed path from the driver through compressive rows
+    // whose receiving parts actually moved away along the normal.
+    // These multipliers measure the displacement projection only.
+    predict.transmittedMotion = (group, from, to, epsilon, corrected) => {
+      const reached=new Set([group.driver]), tol=epsilon*.01;
+      let before;
+      do {
+        before=reached.size;
+        for (const {plane,lambda} of contacts) {
+          if (!(lambda>0)) continue;
+          const {vertices,weights,normal}=plane;
+          let a=null,b=null,u=0,v=0;
+          for (let j=0;j<vertices.length;j++) {
+            const i=vertices[j],part=group.parts[i],w=weights[j];
+            if (!part || Math.abs(w)<=1e-12) continue;
+            let shift=0;
+            for (let k=0;k<3;k++) shift+=normal[k]*(to[i][k]-from[i][k]);
+            if (w>0){a=part;u+=w*shift;}
+            else {b=part;v+=w*shift;}
+          }
+          if (!a || !b || a===b || !included(group,a) || !included(group,b)) continue;
+          if (u < -tol && v > tol && reached.has(a)) reached.add(b);
+          if (v < -tol && u > tol && reached.has(b)) reached.add(a);
+        }
+        if (reached.size===group.members.length) return corrected;
+      } while (reached.size>before);
+      if (!reached.has(input.other)) return null;
+      // A later normal can unload an entire branch. Restore its original
+      // coordinates exactly, including any small residual from correction.
+      // The remaining group must pass fresh shape, cursor and CCD checks.
+      const restored=corrected.slice(), {order}=group.system.factor;
+      for (const part of group.members) {
+        if (reached.has(part)) continue;
+        for (const col of part.columns) {
+          const k=3*order[col];
+          for (let i=k;i<k+3;i++) restored[i]=beta[i];
+        }
+      }
+      return restored;
+    };
     // Keep only the scalar gap lost to correction, in world units.
     predict.correctionLoss = (corrected, cap) => {
       const drift = difference(previous,corrected);
@@ -527,15 +651,21 @@ const FoldSolver = (() => {
       value + dot(model.basis[i], beta.subarray(axis*r, (axis+1)*r))));
   }
 
-  function edgeError(model, points) {
-    function length(a, b) {
-      const x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
-      return Math.sqrt(x*x+y*y+z*z);
-    }
-    let sum = 0;
-    for (const [a,b] of model.edges) {
-      const error = length(points[a-1], points[b-1]) - length(model.vertices[a-1], model.vertices[b-1]);
-      sum += error*error;
+  function edgeLength(a,b) {
+    const x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
+    return Math.sqrt(x*x+y*y+z*z);
+  }
+
+  // The corrector only needs a pass/fail result above its larger tolerance.
+  // Calls without a limit still compute the full norm for display and tests.
+  function edgeError(model, points, restLengths=null, limit=Infinity) {
+    let sum=0;
+    for (let i=0; i<model.edges.length; i++) {
+      const [a,b]=model.edges[i];
+      const rest=restLengths ? restLengths[i] : edgeLength(model.vertices[a-1],model.vertices[b-1]);
+      const error=edgeLength(points[a-1],points[b-1])-rest;
+      sum+=error*error;
+      if (sum>limit*limit) return Infinity;
     }
     return Math.sqrt(sum);
   }
@@ -758,9 +888,11 @@ const FoldSolver = (() => {
   }
 
   const sparse = {
-    evaluate(rows, beta, start, lambda, derivatives, exact = rows.exact) {
+    // Without a reference pose the predictor needs only JᵀJ.
+    evaluate(rows, beta, start=null, lambda=0, derivatives=true) {
+      const tangent = start === null, exact = !tangent && rows.exact;
       const {count, u, p, n, indices} = rows, s = rows.factor, slots = s.edgeSlots;
-      const gradient = derivatives ? vector(n) : null;
+      const gradient = derivatives && !tangent ? vector(n) : null;
       const hessian = derivatives ? (s.hessian ??= vector(6*s.size)).fill(0) : null;
       let squares = 0;
       for (let i = 0; i < count; i++) {
@@ -774,10 +906,10 @@ const FoldSolver = (() => {
         }
         // r = |d|² - |p|² and dr/dβ_m = 2 d u_m. Add 2r to the diagonal
         // of the outer product only for the exact Hessian.
-        const residual = (dx*dx-a*a) + (dy*dy-b*b) + (dz*dz-c*c);
+        const residual = tangent ? 0 : (dx*dx-a*a) + (dy*dy-b*b) + (dz*dz-c*c);
         squares += residual*residual;
         if (!derivatives) continue;
-        for (let x = first; x < last; x++) {
+        if (!tangent) for (let x = first; x < last; x++) {
           const k = 3*u.index[x], f = u.coef[x];
           gradient[k]   += 2*dx*f*residual;
           gradient[k+1] += 2*dy*f*residual;
@@ -795,6 +927,7 @@ const FoldSolver = (() => {
           hessian[h+3] += uu*yy; hessian[h+4] += uu*yz; hessian[h+5] += uu*zz;
         }
       }
+      if (tangent) return {hessian};
       let penalty = 0;
       for (let i = 0; i < n; i++) {
         const delta = beta[i]-start[i];
@@ -821,7 +954,9 @@ const FoldSolver = (() => {
       const {order, start, rowIndex, rowStart, rowSlot, rowEnd, size, metric} = rows.factor;
       const l = buffer ?? (rows.factor.numeric ??= vector(9*size));
       const work = rows.factor.work ??= vector(3*n);
-      for (let j = 0; j < order.length; j++) {
+      const columns=rows.columns, count=columns ? columns.length : order.length;
+      for (let col=0; col<count; col++) {
+        const j=columns ? columns[col] : col;
         for (let p = start[j]; p < start[j+1]; p++) {
           const k = 9*rowIndex[p], h = 6*p;
           const shift = metric ? damping*metric[p] : 0;
@@ -878,7 +1013,9 @@ const FoldSolver = (() => {
       const {order, start, rowIndex} = rows.factor;
       const x = vector(gradient.length);
       for (let i = 0; i < x.length; i++) x[i] = -gradient[i];
-      for (let j = 0; j < order.length; j++) {
+      const columns=rows.columns, count=columns ? columns.length : order.length;
+      for (let col=0; col<count; col++) {
+        const j=columns ? columns[col] : col;
         const k = 3*order[j], a = 9*start[j];
         const u = x[k] /= l[a];
         const v = x[k+1] = (x[k+1]-l[a+3]*u)/l[a+4];
@@ -891,7 +1028,8 @@ const FoldSolver = (() => {
         }
       }
       // Solve each transposed block in one pass over its neighbours.
-      for (let j = order.length-1; j >= 0; j--) {
+      for (let col=count-1; col>=0; col--) {
+        const j=columns ? columns[col] : col;
         const k = 3*order[j], a = 9*start[j];
         let u = x[k], v = x[k+1], w = x[k+2];
         for (let p = start[j]+1; p < start[j+1]; p++) {
