@@ -34,7 +34,7 @@ const textByLanguage={
 };
 let language="zh", hintKind="idle", hintNode=0;
 let contactEnabled=false;
-let model, fixedNodes, rows, beta, contact, gesture=null, frame=0;
+let model, fixedNodes, rows, beta, contact, contactReference, gesture=null, frame=0;
 const touchPoints=new Map();
 
 function showHint(kind="idle",node=0) {
@@ -90,7 +90,7 @@ function toggleContact() {
   if(gesture || job || frame) finish();
   const enabled=!contactEnabled;
   try {
-    contact=enabled && model ? new FoldContact(model,camera.points) : null;
+    contact=enabled && model ? new FoldContact(model,camera.points,contactReference) : null;
   } catch {
     // A drag with contact off may have left panels intersecting.
     showHint("contactInvalid");
@@ -106,7 +106,7 @@ function toggleContact() {
 function openEditor() {
   finish();
   menu.value="custom";
-  model=null;contact=null;camera.model=null;camera.drawPattern=()=>editor.draw();
+  model=null;contact=null;contactReference=null;camera.model=null;camera.drawPattern=()=>editor.draw();
   editButton.hidden=true;
   document.getElementById("reset").hidden=true;document.getElementById("export").hidden=true;
   editor.open();
@@ -118,9 +118,12 @@ function activateModel(next) {
   // starts with fresh swept bounds, even if the master model was cached.
   const initial=Float64Array.from(next.initialBeta);
   const points=FoldSolver.coordinates(next,initial);
-  const nextContact=contactEnabled ? new FoldContact(next,points) : null;
+  // Drawings have a flat reference for their convex pieces. Other models
+  // can start folded. Keep that initial triangulation across switch changes.
+  const reference=next.renderPieces ? next.vertices : points;
+  const nextContact=contactEnabled ? new FoldContact(next,points,reference) : null;
   editor.leave();camera.drawPattern=null;finish();
-  model=next;contact=nextContact;
+  model=next;contact=nextContact;contactReference=reference;
   document.getElementById("reset").hidden=false;document.getElementById("export").hidden=false;
   editButton.hidden=false;labelDrawingEntry();
   canvas.setAttribute("aria-label",textByLanguage[language].canvas);
@@ -147,7 +150,7 @@ function correctToward(node,target) {
 function* dragSteps(node,target) {
   const [x,y]=camera.projected[node-1];
   const dx=target[0]-x, dy=target[1]-y;
-  const distance=Math.hypot(dx,dy);
+  const distance=Math.hypot(dx,dy), minProgress=.035;
   if(distance<.65) return false;
   const delta=camera.worldDisplacement(dx,dy);
   // Cache only within this gesture. Both touch and pointer drags keep the
@@ -162,6 +165,7 @@ function* dragSteps(node,target) {
   const stepFactor=drag.stepFactor ?? 1;
   // Backtrack the prediction near singular poses before trying the three
   // original point steps. Neither path can publish an unchecked result.
+  const targetIterations=8;
   const tangentAttempts=4, attempts=tangentAttempts+3;
   for(let retry=0;retry<attempts;retry++) {
     const project=retry<tangentAttempts;
@@ -200,71 +204,121 @@ function* dragSteps(node,target) {
         return total*input.motionWeight<=(1.85*step*length)**2;
       };
       if(solution.rejected || !usable(solution.beta,scale)) continue;
-      let candidate=solution.beta, sliding=false, pushed=null, chain=null;
+      let iterations=solution.iterations;
+      let candidate=solution.beta, sliding=false, pushed=false, chain=null;
       if(contact) {
         let step=scale;
-        let limit=yield* contact.limit(camera.points,points);
+        // Even the free drag can rotate both sides of a remote contact.
+        // Let CCD test a rotating separating axis before subdividing.
+        let limit=yield* contact.limit(camera.points,points,false,true);
         // Interpolation can distort lengths. Correct and sweep each shortened
         // step, including when a turn limit exposes a contact on the way.
-        function* shorten() {
-          const fraction=.9*limit.fraction, seed=beta.slice();
-          for(let i=0;i<seed.length;i++) seed[i]+=fraction*(candidate[i]-beta[i]);
-          step*=fraction;
+        function* shorten(path=null, maxError=Infinity) {
+          const end=path?.end || candidate, fraction=.9*(path?.hit || limit).fraction;
+          const size=(path?.step ?? step)*fraction, seed=beta.slice();
+          for(let i=0;i<seed.length;i++) seed[i]+=fraction*(end[i]-beta[i]);
           const clipped=yield* FoldSolver.correctDragSeed(input,seed,accept,valid,project);
-          candidate=clipped.beta;
-          if(!usable(candidate,step)) return false;
-          limit=yield* contact.limit(camera.points,points);
+          if(!usable(clipped.beta,size) || (path && cursorError()>=maxError)) return false;
+          const sweep=yield* contact.limit(camera.points,points,false,true);
+          // Do not replace the original approach with another blocked one.
+          if(path && sweep.fraction!==1) return false;
+          candidate=clipped.beta;step=size;limit=sweep;
           return true;
         }
         if(limit.fraction<1 && !limit.contact && !(yield* shorten())) continue;
         touching=limit.contact;
-        // Approach distant obstacles with a clipped step first. Project only
-        // close to the surface or when even that approach would be rejected.
+        // A vertex with zero barycentric weight is not the contact point.
+        // A distant fold can first hit the support and then push another
+        // panel when the approach is corrected. Keep that second hit.
         const minAdvance=.01;
+        const remote=project && limit.plane && !limit.plane.vertices.some((i,j)=>
+          i===node-1 && Math.abs(limit.plane.weights[j])>1e-12);
+        // Resolve early self-contact jointly. A subpixel gap also counts
+        // as near even if co-moving panels take most of a step to close it.
+        const closeHit=()=>limit.plane &&
+          (limit.fraction<(input.parts ? minAdvance : .25) ||
+            limit.plane.room<=contact.epsilon || limit.plane.room*camera.scale<1);
+        if(remote && !closeHit() && !(yield* shorten())) return false;
         // Pressure at the same feature can reuse a stop. A different
         // blocking feature can admit a push even in the same direction.
         const sameFeature=feature=>feature && limit.feature?.every((v,i)=>v===feature[i]);
         const jam=drag.jam;
         const repeated=jam?.pose===beta && sameFeature(jam.feature) &&
           dx*jam.u+dy*jam.v>=jam.distance && Math.abs(dx*jam.v-dy*jam.u)<.65;
-        const pair=project && !repeated && limit.plane && limit.fraction<.25
+        const pair=project && !repeated && closeHit()
           ? FoldSolver.contactInput(input,limit.plane,contact.epsilon) : null;
-        // After a joint rotation the two corrected panels can open a small
-        // gap. Continue only on a fresh CCD hit with that same part.
-        if(pair && (limit.fraction<minAdvance || limit.plane.room<=contact.epsilon ||
-            (pair.other && pair.other===drag.pushed && limit.plane.room*camera.scale<1))) {
+        // A tiny fraction can still be a useful approach on a long drag.
+        const canAdvance=limit.fraction>=minAdvance ||
+          (remote && distance-cursorError(.9*limit.fraction)>minProgress);
+        if(pair) {
           const stopError=cursorError(.9*limit.fraction);
           // On long folds even the unconstrained point can advance by
           // less than .01 pixel. Require a fraction of that useful motion.
           const minGain=Math.min(.01,.02*Math.max(0,stopError-cursorError()));
-          // New contact normals have a separate, bounded budget in the
-          // predictor. Spend the four original trials on nonlinear retries.
-          let trials=0;
-          const cached=sameFeature(drag.chain?.features[0]) ? drag.chain : null;
-          function* trySlide(first,expand,hints) {
-            const predict=FoldSolver.slidePredictor(first,beta,delta,step,axes,retry>0);
+          // Keep one projection per reference pose. All blocking rows in
+          // that projection use the same tangent factor, including late hits.
+          let trials=0, saturated=false, partial=null;
+          let bestError=Math.min(distance-minProgress,stopError-minGain);
+          // On one sheet a negligible free step can be better resolved
+          // from the drag objective. Between parts even a tiny movement
+          // at the picked point can transmit pressure at the far end.
+          let endpoint=remote && (input.parts || distance-cursorError()>minProgress) ? candidate : null;
+          // A dense sheet can expose many alternating edge and vertex
+          // contacts. Use twice the median edge length for smoothing.
+          // Multi-part stacks keep the existing independent block solves.
+          const spread=!input.system.exact && (input.rows.partCount ?? 1)<=2 && contact.crowded
+            ? 2*contact.medianEdge : 0;
+          // Several distant folds on one sheet can be pressing at once.
+          // All of them share the same correction and need no load graph.
+          const protectSheet=!input.parts && !input.system.exact && !spread;
+          let transfer;
+          function* trySlide(first,expand,hints,initial=limit,reference=endpoint) {
+            const predict=FoldSolver.slidePredictor(first,beta,delta,step,axes,retry>0,
+              reference,contact.epsilon,spread);
             if(!predict) return;
-            let group=first, hit=limit, corrected, approx, near;
-            let turnCap=1, turns=0, seed, fraction;
-            let hintIndex=1, estimate=hints?.loss?.[0];
+            let group=first, hit=initial, corrected, approx, near;
+            let stepCap=1, cuts=0, seed, fraction;
+            let hintIndex=protectSheet ? 0 : 1, estimate=hints?.loss?.[0];
+            function reduceSeed(cap=1) {
+              if(!seed || ++cuts>3) return false;
+              const cut=Math.min(cap,cuts===1 ? .5 : .35);
+              stepCap*=cut;
+              fraction*=cut;
+              for(let i=0;i<seed.length;i++) seed[i]=beta[i]+cut*(seed[i]-beta[i]);
+              return true;
+            }
+            function nextHint() {
+              while(hints && hintIndex<hints.features.length) {
+                const i=hintIndex++, feature=hints.features[i];
+                // On one sheet the order of pressing folds can change.
+                // Retest each feature, even after a previous one lifts off.
+                if(protectSheet && sameFeature(feature)) continue;
+                const check=contact.probe(camera.points,approx,feature);
+                if(check?.plane && (check.plane.room<=contact.epsilon ||
+                    (protectSheet ? check.plane.room*camera.scale<1 :
+                      !group.system.exact && check.fraction<.05 && check.plane.room*camera.scale<.1))) {
+                  estimate=hints.loss?.[i];
+                  return check;
+                }
+                if(!protectSheet) break;
+              }
+              hints=null;
+              return null;
+            }
             while(trials<4) {
               if(!hit.plane) {
                 // A narrow panel can turn too far only after a neighbour
                 // joins the step. Shorten and recheck the entire group.
-                if(hit.contact || !seed || ++turns>3) return;
-                const cut=Math.min(.8*hit.fraction,turns===1 ? .5 : .35);
-                turnCap*=cut;
-                fraction*=cut;
-                for(let i=0;i<seed.length;i++) seed[i]=beta[i]+cut*(seed[i]-beta[i]);
+                if(hit.contact || !reduceSeed(.8*hit.fraction)) return;
               } else {
                 if(expand && hit!==limit) group=FoldSolver.contactInput(group,hit.plane,contact.epsilon);
                 const count=predict.count;
-                fraction=turnCap*(trials<2 ? 1 : .5**(trials-1));
+                fraction=stepCap*(trials<2 ? 1 : .5**(trials-1));
                 seed=predict(hit.plane,corrected,fraction,group,estimate,hit.more);
                 estimate=0;
                 if(!seed) {
-                  // Do not repeat a saturated solve without the cached hints.
-                  if(count>=predict.limit) trials=4;
+                  // Stop adding rows to this projection at its normal limit.
+                  if(count>=predict.limit) {saturated=true;trials=4;}
                   return;
                 }
                 if(!count || predict.count===count) trials++;
@@ -273,23 +327,16 @@ function* dragSteps(node,target) {
               // A sustained push often follows the same features. Recheck
               // them on the cheap linear seed before another full solve.
               const hint=hints?.features[hintIndex];
-              // A compact stack can have thousands of candidate pairs.
-              // Find its earliest hit rather than spending the contact
-              // budget on later obstacles in arbitrary traversal order.
-              const scan=contact.longScan && !predict.stack && !(group.other && model.faces.length<=32);
+              // A raw seed can repeatedly hit the same moving edge on
+              // a dense patch. Resolve the earliest hit on the corrected
+              // path there and on compact stacks with many nearby pairs.
+              const scan=!spread && contact.longScan && !predict.stack && !(group.other && model.faces.length<=32);
               const expandStack=predict.stack && expand && (!group.members ||
                 group.members.length<input.rows.partCount);
               if(hint || scan || expandStack) approx=FoldSolver.coordinates(model,seed,approx);
               if(hint) {
-                const check=contact.probe(camera.points,approx,hint);
-                // Thin folds can open a subpixel gap during correction.
-                if(check?.plane && (check.plane.room<=contact.epsilon ||
-                    (!group.system.exact && check.fraction<.05 && check.plane.room*camera.scale<.1))) {
-                  estimate=hints.loss?.[hintIndex];
-                  hintIndex++;
-                  hit=check;corrected=null;continue;
-                }
-                hints=null;
+                const check=nextHint();
+                if(check) {hit=check;corrected=null;continue;}
               }
               // A cold or changing stack may have several independent
               // neighbours. Retest only its boundary on this affine seed.
@@ -303,30 +350,52 @@ function* dragSteps(node,target) {
                 const check=yield* contact.limit(camera.points,approx,true,!!group.other);
                 if(check.plane) {hit=check;corrected=null;continue;}
               }
-              const next=yield* FoldSolver.correctDragSeed(group,seed,accept,valid,true);
-              if(!usable(next.beta,step*fraction) || cursorError()>=stopError-(group.other?minGain:.01)) return;
-              // Once a stack changes contact points, pressure can arrive
-              // along a different link from the one that first blocked us.
+              // On a connected sheet a fifth hit must not disable protection
+              // for the first four. Only violated rows require a back-solve.
+              const protect=protectSheet || (!spread && !group.members && predict.count<=4);
+              let next;
+              for(;;) {
+                next=yield* FoldSolver.correctDragSeed(group,seed,accept,valid,true,
+                  protect ? predict.correct : null,protectSheet ? targetIterations : undefined);
+                if(!protectSheet) break;
+                iterations=Math.max(iterations,next.iterations);
+                if(!next.limited) break;
+                // Retry from the last displayed pose and shorten the whole
+                // prediction. Never continue from an unfinished correction.
+                if(!reduceSeed()) return;
+                yield 0;
+              }
+              if(!usable(next.beta,step*fraction) || cursorError()>=stopError-(group.other||remote?minGain:.01)) return;
+              // Check the whole group, including a receiver which joined
+              // after a slide on a fixed panel or a self-contact.
               let pushing=!group.members &&
-                FoldSolver.transmitsPressure(first,limit.plane,camera.points,points,contact.epsilon);
-              if(first.other && !pushing && !group.members && !predict.stack) return input;
+                predict.pushes(group,camera.points,points,contact.epsilon);
+              if(group.other && !pushing && !group.members && !predict.stack && !remote) return input;
               const batch=predict.stack && group.members && predict.count<predict.limit ? predict.limit : 0;
-              hit=yield* contact.limit(camera.points,points,scan,pushing || !!group.members,batch);
+              hit=yield* contact.limit(camera.points,points,scan,true,batch);
               if(hit.fraction===1) {
-                const motion=group.members
-                  ? predict.transmittedMotion(group,camera.points,points,contact.epsilon,next.beta) : next.beta;
-                if(group.members) pushing=!!motion;
-                if(first.other && !pushing) return group.members ? first : input;
+                let motion=next.beta;
+                if(group.members || (group.other && !pushing))
+                  ({motion,pushing}=predict.transmittedMotion(group,camera.points,points,contact.epsilon,next.beta));
                 // Restoring an unloaded part changes the path. Verify
                 // the entire motion again and discard the old hints.
                 if(motion!==next.beta) {
-                  if(!usable(motion,step*fraction) || cursorError()>=stopError-minGain) return first;
+                  const fallback=group.members ? first : input;
+                  if(!usable(motion,step*fraction) || cursorError()>=stopError-minGain) return fallback;
                   hit=yield* contact.limit(camera.points,points,true,true);
-                  if(hit.fraction!==1) return first;
+                  if(hit.fraction!==1) {
+                    // The first end of a broad contact may lift off while
+                    // the other end is still pressing the same receiver.
+                    // Retry that verified hit from the restored motion.
+                    if(expand && trials<4 && !group.members && hit.plane &&
+                        FoldSolver.contactInput(input,hit.plane,contact.epsilon).other===group.other)
+                      transfer={group,hit,motion};
+                    return fallback;
+                  }
                 }
                 candidate=motion;limit=hit;sliding=true;
                 if(pushing) {
-                  pushed=first.other || first.system;
+                  pushed=true;
                   if(predict.count>1 && motion===next.beta) {
                     // Only long, flexible stacks need an estimate of the
                     // next correction. Keep it below a fraction of a pixel.
@@ -337,41 +406,72 @@ function* dragSteps(node,target) {
                 }
                 return;
               }
+              // A second obstacle can cut a promising slide short. Save
+              // the best prefix on the picked part only. Independent parts
+              // must always pass the full load-path check above.
+              if(remote && !group.other && hit.contact && hit.fraction>0) {
+                const error=cursorError(.9*hit.fraction);
+                if(error<bestError) {
+                  bestError=error;
+                  partial={end:next.beta,step:step*fraction,hit};
+                }
+              }
               corrected=next.beta;
             }
           }
-          try {
-            let fallback=yield* trySlide(pair,true,cached);
-            // A bad hint must not prevent an otherwise possible slide.
-            if(!sliding && !fallback && cached && trials<4) fallback=yield* trySlide(pair,true);
-            if(fallback && trials<4) yield* trySlide(fallback,false);
-          } catch {
-            // A failed slide can still use the original checked approach below.
+          // A corrected endpoint can overestimate motion across a tight fold.
+          // On failure try the start tangent once with no cached contacts.
+          let cached=(protectSheet || sameFeature(drag.chain?.features[0])) ? drag.chain : null;
+          const mobile=sign=>limit.plane.vertices.some((i,j)=>
+            sign*limit.plane.weights[j]>1e-12 && input.basis[i].index.length);
+          let alternative=(protectSheet && !!endpoint) ||
+            (input.system.n<=3*24 && (remote || (mobile(1) && mobile(-1))));
+          for(;;) {
+            try {
+              let fallback=yield* trySlide(pair,true,cached);
+              if(!sliding && !fallback && cached && trials<4) fallback=yield* trySlide(pair,true);
+              if(fallback && transfer && trials<4) {
+                const {group,hit,motion}=transfer;
+                transfer=null;
+                yield* trySlide(group,false,null,hit,motion);
+              }
+              if(!sliding && fallback && trials<4) yield* trySlide(fallback,false);
+            } catch {
+              // A failed projection can still use a checked shorter step.
+            }
+            if(sliding || !alternative || (saturated && !(protectSheet && cached))) break;
+            alternative=false;
+            endpoint=endpoint ? null : candidate;
+            cached=null;transfer=null;trials=0;
           }
+          if(!sliding && partial) sliding=yield* shorten(partial,stopError-minGain);
           if(!sliding) drag.jam={pose:beta,feature:limit.feature,u:dx/distance,v:dy/distance,distance};
         }
         // Once contact is established never retry through it with a point step.
         if(touching && !sliding) {
           showHint("contact");
-          if(limit.fraction<minAdvance || !(yield* shorten()) || limit.fraction!==1) return false;
+          if(limit.fraction<1 && (!canAdvance || !(yield* shorten()))) return false;
+          // A corrected approach may meet a second fold before the first.
+          if(limit.fraction<1 && (remote || pair) && !(yield* shorten())) return false;
+          if(limit.fraction!==1) return false;
         } else if(limit.fraction!==1) continue;
         drag.jam=null;
       }
       // On a long drag, aim for about eight Gauss-Newton iterations by
       // adjusting the next prediction only. Recover the full step gradually.
       if(!input.system.exact) {
-        const adjustment=Math.min(1.5,8/solution.iterations);
+        const adjustment=Math.min(1.5,targetIterations/iterations);
         drag.stepFactor=Math.max(.25,Math.min(1,stepFactor*adjustment));
       }
       beta=candidate;
       camera.points=points;
-      drag.pushed=pushed;drag.chain=chain;
+      drag.chain=chain;
       if(sliding) showHint(pushed?"push":"slide");
       else if(!touching && (hintKind==="contact" || hintKind==="slide" || hintKind==="push")) showHint(gesture?"drag":"keys",node);
       camera.draw();
       const p=camera.projected[node-1];
       const remaining=Math.hypot(target[0]-p[0],target[1]-p[1]);
-      return remaining>.65 && distance-remaining>.035;
+      return remaining>.65 && distance-remaining>minProgress;
     } catch(error) {
       if(touching) { showHint("contact"); return false; }
       // Retry with a smaller physical increment before keeping the last accepted configuration.

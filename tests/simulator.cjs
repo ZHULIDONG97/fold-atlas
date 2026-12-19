@@ -242,3 +242,28 @@ test("a second gesture cannot leave stale Gauss-Newton factors in a projected dr
     assert.notDeepEqual(actual, beta);
   }
 });
+
+test("a remote projection keeps the corrected endpoint and its own copy of the Gauss-Newton factor", () => {
+  for (const model of [models.checker, models.cloth]) {
+    const rows = S.constraints(model, null), start = model.initialBeta;
+    const project = overwrite => {
+      const input = S.dragInput(model, rows, 25), end = projectedStep(model, input, start);
+      const version = rows.factor.version;
+      const predict = S.slidePredictor(input, start, [0.005,0,0.015], 1, xz, false, end);
+      assert.equal(rows.factor.version, version);
+      // A correction can overwrite the shared factor before the next hit.
+      if (overwrite) projectedStep(model, S.dragInput(model, rows, 1), start);
+      const i = 40, p = S.coordinates(model, start)[i], q = S.coordinates(model, end)[i];
+      const delta = p.map((x,k) => x-q[k]), length = Math.hypot(...delta);
+      assert.ok(length > 1e-8);
+      const normal = delta.map(x => x/length);
+      const plane = {vertices:[i,S.supportNodes(model)[0]-1], weights:[1,-1], normal};
+      assert.deepEqual(predict({...plane, room:2*length}), end);
+      const constrained = predict({...plane, room:0});
+      const t = S.coordinates(model, constrained)[i];
+      assert.ok(Math.abs(normal.reduce((sum,x,k) => sum+x*(t[k]-p[k]), 0)) < 1e-10);
+      return constrained;
+    };
+    assert.deepEqual(project(true), project(false));
+  }
+});

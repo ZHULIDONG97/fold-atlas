@@ -842,6 +842,34 @@ test("self-contact on a connected strip can push the movable panel under the tip
   }
 });
 
+test("a bent strip pushes at the opposite corner even when neither contact point is picked",()=>{
+  const app=contactStudio(), {camera}=app;
+  const {m}=foldedStrip(0,{mobile:true,tri:true,gap:.000201});
+  const picked=m.vertices.findIndex(([x,y])=>x===1 && y<0);
+  const far=m.vertices.findIndex(([x,y])=>x===2 && y>0);
+  assert.ok(!S.constraints(m,null).parts);
+  // Almost parallel motion used to exhaust the fixed-axis sweep before it
+  // found a usable normal. A small change of direction should still work.
+  for(const dx of [3.475,3.5,3.525]) {
+    app.activateModel(m);
+    const before=camera.points, [x,y]=camera.projected[picked];
+    const guard=app.guard(), check=guard.limit;
+    let first;
+    guard.limit=function*(...args) {
+      const result=yield* check.apply(this,args);
+      if(result.contact) first??=result;
+      return result;
+    };
+    app.correctToward(picked+1,[x+dx,y-8.5]);
+    assert.ok(first?.plane && !first.plane.vertices.includes(picked));
+    assert.equal(app.hint(),"push");
+    assert.ok(camera.projected[picked][1]<y-5);
+    assert.ok(camera.points[far][2]>before[far][2]+.01);
+    assert.ok(S.edgeError(m,camera.points)<=1e-4);
+    assert.equal(finish(new FoldContact(m,before).limit(before,camera.points,false,true)).fraction,1);
+  }
+});
+
 test("the built-in accordion transmits pressure between the two sides of its fixed panel",()=>{
   const app=contactStudio(), {camera}=app, source=S.toMasters(models.accordion);
   const m={...source,initialBeta:source.initialBeta.slice(),initialView:[0,.38]};
@@ -866,6 +894,110 @@ test("the built-in accordion transmits pressure between the two sides of its fix
   app.correctToward(5,[x-3,y-1]);
   assert.ok(camera.points[4][0]<pushed[4][0]);
   for(let i=6;i<m.vertices.length;i++) assert.deepEqual(camera.points[i],pushed[i]);
+});
+
+// Two long arms meet next to the support. Pull the second vertex from
+// the outside of the left arm, several folds away from the contact.
+function longArms(n) {
+  const width=1.1, creases=[];
+  const outline=[[-n,-1],[width+n,-1],[width+n,1],[-n,1]];
+  for(let j=0;j<n;j++) for(const x of [-j,width+j]) creases.push([[x,-1],[x,1]]);
+  const m=C.build({outline,creases});
+  const b=rad(150), dx=width+Math.cos(b), dz=Math.sin(b);
+  const a=Math.PI-Math.atan2(dz,dx)-Math.asin(.000101/Math.hypot(dx,dz));
+  m.masterVertex.forEach((v,i)=>{
+    const [x]=m.vertices[v], t=x<0 ? a : b;
+    m.initialBeta[3*i]=Math.sign(x)*(Math.cos(t)-1);
+    m.initialBeta[3*i+2]=Math.sin(t);
+  });
+  m.initialView=[0,.41];
+  const id=u=>m.vertices.findIndex(([x,y])=>Math.abs(x-u)<1e-8 && y<0);
+  return {m,picked:id(1-n),receiver:id(width+1)};
+}
+
+test("a remote push crosses the fixed panel only through contact, then detaches on reversal",()=>{
+  const app=studio(undefined,.001), {camera,canvas}=app;
+  for(const n of [6,18]) {
+    const {m,picked,receiver}=longArms(n);
+    assert.equal(S.constraints(m,null).exact,n===6);
+    app.activateModel(m);
+    const [x,y]=camera.projected[picked], flat=camera.points;
+    app.correctToward(picked+1,[x+3.5,y+8.5]);
+    assert.deepEqual(camera.points[receiver],flat[receiver]);
+    app.activateModel(m);
+    app.toggle.click();
+    const before=camera.points, guard=new FoldContact(m,before);
+    assert.equal(camera.pick(x,y),picked+1);
+    canvas.pointer("pointerdown",x,y);
+    canvas.pointer("pointermove",x+3.5,y+8.5);
+    app.tick();
+    const pressed=camera.points, [u,v]=camera.projected[picked];
+    assert.equal(app.hint(),"push");
+    assert.ok(v>y+1 && pressed[receiver][2]>before[receiver][2]+.003);
+    assert.ok(S.edgeError(m,pressed)<=1e-4);
+    assert.equal(finish(guard.limit(before,pressed,false,true)).fraction,1);
+    canvas.pointer("pointermove",u-6,v-8);
+    app.tick();
+    assert.ok(camera.projected[picked][1]<v-1);
+    m.vertices.forEach(([x],i)=>{if(x>=0)assert.deepEqual(camera.points[i],pressed[i]);});
+    assert.ok(S.edgeError(m,camera.points)<=1e-4);
+    assert.equal(finish(guard.limit(pressed,camera.points,false,true)).fraction,1);
+    canvas.pointer("pointercancel",u-6,v-8);
+    app.toggle.click();
+  }
+});
+
+test("a support hit and a later push on a different arm share one drag step",()=>{
+  // Cross section of the driving arm in its folded pose. Unroll its
+  // lengths to make an ordinary drawing with a fixed rectangular centre.
+  const z=.000081, section=[[0,0],[1,z],[2.5,.9],[3.3,1.6],[4.3,1.1]];
+  const left=[0], width=4.2;
+  for(let j=1;j<section.length;j++) {
+    const [x,h]=section[j], [u,v]=section[j-1];
+    left.push(left.at(-1)-Math.hypot(x-u,h-v));
+  }
+  const slope=(.9-z)/1.5, tipX=1.8, tipZ=z+(tipX-1)*slope-.0004*Math.hypot(1,slope);
+  const right=width+Math.hypot(width-tipX,tipZ);
+  const outline=[[left.at(-1),-1],[right,-1],[right,1],[3,1],[3,2],[1,2],[1,1],[left.at(-1),1]];
+  const creases=[...left.slice(0,-1),width].map(x=>[[x,-1],[x,1]]);
+  creases.push([[1,1],[3,1]]); // Unrelated wing.
+  const m=C.build({outline,creases});
+  m.initialView=[0,.37];
+  m.masterVertex.forEach((v,i)=>{
+    const [x]=m.vertices[v];
+    if(x>=0 && x<=width) return;
+    const [u,h]=x<0 ? section[left.findIndex(q=>Math.abs(x-q)<1e-8)] : [tipX,tipZ];
+    m.initialBeta[3*i]=u-x;
+    m.initialBeta[3*i+2]=h;
+  });
+  const app=contactStudio(), {camera}=app;
+  app.activateModel(m);
+  const id=u=>m.vertices.findIndex(([x,y])=>Math.abs(x-u)<1e-8 && y<0);
+  const picked=id(left[3]), receiver=id(right), before=camera.points;
+  const guard=app.guard(), check=guard.limit, hits=[];
+  guard.limit=function*(...args) {
+    const hit=yield* check.apply(this,args);
+    if(hit.plane) hits.push(hit.plane.vertices);
+    return hit;
+  };
+  const [x,y]=camera.projected[picked];
+  app.correctToward(picked+1,[x-4,y+6]);
+  const after=camera.points;
+  assert.ok(hits.length>=2 && !hits[0].includes(receiver));
+  assert.ok(hits.some(ids=>ids.includes(receiver)) && hits.every(ids=>!ids.includes(picked)));
+  assert.equal(app.hint(),"push");
+  assert.ok(after[receiver][2]<before[receiver][2]-.03);
+  assert.ok(S.edgeError(m,after)<=1e-4);
+  const reference=new FoldContact(m,before);
+  assert.equal(finish(reference.limit(before,after,false,true)).fraction,1);
+  const [u,v]=camera.projected[picked];
+  app.correctToward(picked+1,[u+4,v-6]);
+  assert.ok(camera.points[picked][2]>after[picked][2]+.01);
+  assert.deepEqual(camera.points[receiver],after[receiver]);
+  m.vertices.forEach(([,y],i)=>{
+    if(y>1) {assert.deepEqual(after[i],before[i]);assert.deepEqual(camera.points[i],before[i]);}
+  });
+  assert.equal(finish(reference.limit(after,camera.points,false,true)).fraction,1);
 });
 
 test("touch drags can bring a flat drawing into contact and continue folding both flaps",()=>{
@@ -934,6 +1066,26 @@ function foldedFan({triangulate=false,elevations,strips=0,length=triangulate?1.1
   });
   return {m,tips:tips.map(([x,y])=>m.vertices.findIndex(([u,v])=>Math.hypot(x-u,y-v)<1e-8))};
 }
+
+test("remote pressure can leave the first receiver and continue as a slide",()=>{
+  const {m,tips}=foldedFan({strips:3}), app=contactStudio(), {camera}=app;
+  app.activateModel(m);
+  const picked=m.vertices.findIndex(([x,y])=>x>1 && x<1.2 && y<0);
+  const {parts}=S.constraints(m,null), before=camera.points, reference=new FoldContact(m,before);
+  const [x,y]=camera.projected[picked];
+  app.correctToward(picked+1,[x,y+9]);
+  const mid=camera.points, firstY=camera.projected[picked][1];
+  assert.equal(app.hint(),"push");
+  assert.ok(mid[tips[1]][2]<before[tips[1]][2]-1e-5);
+  assert.equal(finish(reference.limit(before,mid,false,true)).fraction,1);
+  app.correctToward(picked+1,[x,y+18]);
+  const end=camera.points;
+  assert.equal(app.hint(),"slide");
+  assert.ok(camera.projected[picked][1]>firstY+1);
+  parts.forEach((part,i)=>{if(part!==parts[picked])assert.deepEqual(end[i],mid[i]);});
+  assert.ok(S.edgeError(m,end)<=1e-4);
+  assert.equal(finish(reference.limit(mid,end,false,true)).fraction,1);
+});
 
 test("redundant normals allow an older binding row to leave the active set",()=>{
   const {m,tip}=foldedStrip(22), beta=m.initialBeta, rows=S.constraints(m,null);
@@ -1214,3 +1366,212 @@ test("cancelling after the third layer joins discards the entire unfinished moti
   assert.equal(camera.points,before);
   assert.equal(app.frames.size,0);
 });
+
+// A folded perturbed grid with P9 nearly on the fixed P13, and P10
+// nearly on P18. The camera sees P10 in front of P18. Store just the
+// master coordinates of this pose, with the original rest lengths.
+function nearFlatGrid() {
+  const m=S.toMasters(models.grid);
+  const points={
+    2:[-1.999968358267,-0.99999793458,-0.00826017969],
+    4:[-0.000010548553,-0.999984335239,0.000317670147],
+    5:[0.974007552607,-0.984565156312,0.226262423286],
+    6:[-0.999841000755,-1.999372684925,-0.039643999092],
+    9:[0.199989187927,0.200014860985,0.000100761273],
+    10:[0.998212202625,0.000311578259,0.054705011852],
+    15:[1.006510076842,0.947151341687,-0.266910917333],
+    16:[0.941278188999,-1.960299678311,0.43796740995],
+    17:[1.178682136173,-0.788302554179,0.214221993729],
+    20:[1.015277518386,1.902770450788,-0.561360950285],
+    21:[1.901482235435,-2.02795145145,0.166984938547],
+    22:[1.963138612566,-1.030322748724,0.136399116029],
+    24:[1.992971080362,0.892382554534,-0.408836386499],
+    25:[1.997489140558,1.836928287502,-0.73721317565]
+  };
+  m.initialView=[.765,.452];
+  m.masterVertex.forEach((v,i)=>{
+    for(let k=0;k<3;k++) m.initialBeta[3*i+k]=points[v+1][k]-m.vertices[v][k];
+  });
+  return m;
+}
+
+test("remote drags keep the folded grid moving in both normal directions beside its support",()=>{
+  const app=studio(undefined,.001), {canvas,camera}=app, m=nearFlatGrid();
+  app.toggle.click();
+  for(const [id,dx,dy,sign,type] of [[25,8,0,1,"mouse"],[5,6,6,-1,"touch"]]) {
+    app.activateModel(m);
+    camera.zoom*=98.55/camera.scale;
+    camera.draw();
+    const start=camera.points, [x,y]=camera.projected[id-1];
+    assert.equal(camera.pick(x,y),id);
+    const ref=new FoldContact(m,start);
+    assert.ok(Math.hypot(...start[8].map((v,k)=>v-start[12][k]))<1.1*ref.epsilon);
+    canvas.pointer("pointerdown",x,y,1,type);
+    for(let t=1;t<=3;t++) {
+      const before=camera.points;
+      canvas.pointer("pointermove",x+t*dx,y+t*dy,1,type);
+      app.tick();
+      const after=camera.points;
+      const [u,v]=camera.projected[id-1];
+      if(t===1) {
+        assert.equal(app.hint(),"push");
+        assert.ok(Math.hypot(dx,dy)-Math.hypot(x+dx-u,y+dy-v)>1);
+        for(const i of [9,17]) assert.ok(sign*(after[i][2]-start[i][2])>.001);
+      }
+      assert.ok(S.edgeError(m,after)<=1e-4);
+      for(const pin of S.supportNodes(m)) assert.deepEqual(after[pin-1],start[pin-1]);
+      assert.equal(finish(ref.limit(before,after,false,true)).fraction,1);
+    }
+    canvas.pointer("pointerup",x+3*dx,y+3*dy,1,type);
+  }
+});
+
+// A folded 12 × 12 checkerboard with several simultaneous contacts.
+// Only master positions are stored, keyed by their one-based vertex IDs.
+function foldedChecker() {
+  const positions=JSON.parse(readFileSync(join(__dirname,"fixtures/checker-contact.json"),"utf8"));
+  const source=models.checker;
+  const m={...source,initialBeta:source.initialBeta.slice(),initialView:[2.72856,.63729]};
+  m.masterVertex.forEach((v,i)=>{
+    for(let k=0;k<3;k++) m.initialBeta[3*i+k]=positions[v+1][k]-m.vertices[v][k];
+  });
+  return m;
+}
+
+test("enabling contact after folding preserves the checkerboard's collision diagonals",()=>{
+  const m=foldedChecker(), app=studio(), flat=new FoldContact(m,m.vertices);
+  app.activateModel(m);
+  app.toggle.click();
+  assert.deepEqual(app.guard().mesh.edges,flat.mesh.edges);
+  const posed=app.camera.points;
+  assert.equal(finish(flat.limit(posed,posed,false,true)).fraction,1);
+});
+
+test("toggling contact on a pre-folded model keeps the original diagonal choices",()=>{
+  const app=studio(undefined,.001), {camera,toggle}=app;
+  const m=S.toMasters(models.accordion), initial=S.coordinates(m,m.initialBeta);
+  app.activateModel(m);
+  toggle.click();
+  const edges=new FoldContact(m,initial).mesh.edges;
+  assert.deepEqual(app.guard().mesh.edges,edges);
+  const [x,y]=camera.projected[0], before=camera.points;
+  app.correctToward(1,[x+4,y-8]);
+  const folded=camera.points;
+  assert.notEqual(folded,before);
+  toggle.click();
+  toggle.click();
+  assert.equal(camera.points,folded);
+  assert.deepEqual(app.guard().mesh.edges,edges);
+});
+
+test("P133 advances under simultaneous remote contacts and releases on reversal",()=>{
+  const m=foldedChecker(), app=studio(undefined,.001), {camera,canvas}=app;
+  app.toggle.click();
+  app.activateModel(m);
+  camera.zoom*=85.485/camera.scale;
+  camera.draw();
+  const ref=new FoldContact(m,m.vertices), start=camera.points;
+  const [x,y]=camera.projected[132], tx=x-116, ty=y-28.5;
+  const distance=()=>Math.hypot(tx-camera.projected[132][0],ty-camera.projected[132][1]);
+  const initial=distance();
+  function step() {
+    const before=camera.points;
+    app.tick();
+    const after=camera.points;
+    assert.ok(S.edgeError(m,after)<=1e-4);
+    assert.equal(finish(ref.limit(before,after,false,true)).fraction,1);
+    for(const pin of S.supportNodes(m)) assert.deepEqual(after[pin-1],start[pin-1]);
+  }
+  canvas.pointer("pointerdown",x,y);
+  assert.equal(camera.selected,133);
+  canvas.pointer("pointermove",tx,ty);
+  for(let i=0;i<8;i++) {
+    const d=distance();
+    step();
+    assert.ok(distance()<d-.1);
+    if(!i) assert.equal(app.hint(),"push");
+  }
+  assert.ok(initial-distance()>8);
+  const [u,v]=camera.projected[132];
+  canvas.pointer("pointermove",u+8,v+2);
+  step();
+  assert.ok(camera.projected[132][0]>u+.25);
+  canvas.pointer("pointerup",u+8,v+2);
+  assert.equal(camera.selected,null);
+});
+
+test("a touch drag at the overlapping checker corner can use the starting tangent",()=>{
+  const m=foldedChecker(), app=studio(undefined,.001), {camera,canvas}=app;
+  app.activateModel(m);
+  app.toggle.click();
+  camera.zoom*=85.485/camera.scale;
+  camera.draw();
+  const ref=new FoldContact(m,m.vertices), before=camera.points;
+  const [x,y]=camera.projected[25], tx=x+7.39, ty=y+3.06;
+  canvas.pointer("pointerdown",x,y,1,"touch");
+  assert.equal(camera.selected,26);
+  canvas.pointer("pointermove",tx,ty,1,"touch");
+  app.tick();
+  const [u,v]=camera.projected[25];
+  assert.ok(Math.hypot(tx-u,ty-v)<6.5);
+  assert.ok(S.edgeError(m,camera.points)<=1e-4);
+  assert.equal(finish(ref.limit(before,camera.points,false,true)).fraction,1);
+  canvas.pointer("pointerup",tx,ty,1,"touch");
+});
+
+// Two arms of a drawing fold back over the same support. The upper
+// arm has a handle one crease away from the contact. Optionally divide
+// the arms into triangles without changing the initial cross-section.
+function overlappingArms(n,rows,gap) {
+  const top=1.2+gap, reach=3.85;
+  const section=[[3.54,top+.74]];
+  for(let i=n;i>=0;i--) section.push([reach*i/n,top]);
+  const base=section.length;
+  section.push([0,0],[4,0]);
+  for(let i=0;i<=n;i++) section.push([4-reach*i/n,1.2]);
+  const x=[];
+  x[base]=0;
+  const length=i=>Math.hypot(...section[i].map((v,k)=>v-section[i-1][k]));
+  for(let i=base;i>0;i--) x[i-1]=x[i]-length(i);
+  for(let i=base+1;i<section.length;i++) x[i]=x[i-1]+length(i);
+  const a=x[0], b=x.at(-1), outline=[[a,-1],[b,-1],[b,1],[a,1]];
+  const creases=x.slice(1,-1).map(t=>[[t,-1],[t,1]]);
+  const y=k=>2*k/rows-1;
+  for(let j=1;j<rows;j++) creases.push([[a,y(j)],[0,y(j)]],[[4,y(j)],[b,y(j)]]);
+  if(rows>1) for(let i=1;i<x.length;i++) if(i!==base+1)
+    for(let j=0;j<rows;j++) creases.push([[x[i-1],y(j)],[x[i],y(j+1)]]);
+  const m=C.build({outline,creases});
+  m.initialView=[0,.35];
+  m.masterVertex.forEach((v,i)=>{
+    const t=m.vertices[v][0];
+    const [u,z]=section[x.findIndex(w=>Math.abs(w-t)<1e-8)];
+    m.initialBeta[3*i]=u-t;
+    m.initialBeta[3*i+2]=z;
+  });
+  return {m,handle:m.vertices.findIndex(([t,y])=>Math.abs(t-a)<1e-8 && y===-1)};
+}
+
+for(const [n,rows,gap] of [[1,1,.000204],[11,5,.0000408]]) {
+  test("a remote push moves the far side of two overlapping arms and releases it ("+n+" × "+rows+")",()=>{
+    const app=contactStudio(), {camera}=app, {m,handle}=overlappingArms(n,rows,gap);
+    app.activateModel(m);
+    const [x,y]=camera.projected[handle], start=camera.points;
+    const receiver=m.vertices.flatMap(([t],i)=>t>4 ? [i] : []);
+    const ref=new FoldContact(m,start);
+    assert.ok(gap>ref.epsilon && gap<1.05*ref.epsilon);
+    const drag=(dx,dy)=>{
+      const before=camera.points;
+      app.correctToward(handle+1,[x+dx,y+dy]);
+      assert.ok(S.edgeError(m,camera.points)<=1e-4);
+      assert.equal(finish(ref.limit(before,camera.points,false,true)).fraction,1);
+      return camera.points;
+    };
+    const pushed=drag(1,7);
+    assert.equal(app.hint(),"push");
+    assert.ok(Math.max(...receiver.map(i=>start[i][2]-pushed[i][2]))>.0005);
+    assert.ok(camera.projected[handle][1]-y>.3);
+    const released=drag(-1,-7);
+    assert.ok(released[handle][2]>pushed[handle][2]);
+    for(const i of receiver) assert.deepEqual(released[i],pushed[i]);
+  });
+}

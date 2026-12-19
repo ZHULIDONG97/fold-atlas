@@ -44,7 +44,7 @@ const FoldContact = (() => {
     return [nx,ny,nz,ux,uy,uz,ny*uz-nz*uy,nz*ux-nx*uz,nx*uy-ny*ux];
   }
 
-  function topology(model,p) {
+  function topology(model,p,rest) {
     const faces=model.faces.map(ids=>ids.map(i=>3*(i-1)));
     const edges=[], triangles=[], owners=[], sides=[], lookup=new Map();
     function edge(a,b,owner) {
@@ -67,9 +67,9 @@ const FoldContact = (() => {
       // collapse at a T-junction; removing the junction loses incidence.
       while (loop.length>3) {
         let area=0, best=0, pick=-1;
-        for (let i=2; i<loop.length; i++) area+=area2(p,loop[0],loop[i-1],loop[i]);
+        for (let i=2; i<loop.length; i++) area+=area2(rest,loop[0],loop[i-1],loop[i]);
         for (let i=0; i<loop.length; i++) {
-          const s=area2(p,loop.at(i-1),loop[i],loop[(i+1)%loop.length]);
+          const s=area2(rest,loop.at(i-1),loop[i],loop[(i+1)%loop.length]);
           if (s>best && s<=.75*area) { best=s; pick=i; }
         }
         if (pick<0) throw Error("invalid");
@@ -381,11 +381,16 @@ const FoldContact = (() => {
   // contacts can exchange priority without returning a spurious zero.
   const impactDepth=20, scanBudget=2048;
   return class FoldContact {
-    constructor(model,points) {
+    constructor(model,points,reference=points) {
       const n=3*points.length, p=this.center=floats(n);
       flatten(points,p);
       if (!p.every(Number.isFinite)) throw Error("invalid");
-      const mesh=topology(model,p), {edges,triangles}=mesh;
+      // Equal-area ears of a quad can swap order under roundoff after a
+      // fold. Choose diagonals in the reference pose while validating
+      // triangles, clearance and sweep bounds in the live pose.
+      this.mid=floats(n);
+      if (reference!==points) flatten(reference,this.mid);
+      const mesh=topology(model,p,reference===points ? p : this.mid), {edges,triangles}=mesh;
       this.frame=panelFrame(p,mesh,model.fixedFace);
       if (this.frame) changeFrame(p,this.frame);
       const {basis,minAltitude}=frames(p,triangles);
@@ -398,7 +403,7 @@ const FoldContact = (() => {
       this.edges=new Tree(2,edges,p);
       this.triangles=new Tree(3,triangles,p);
       this.stack=ints(64); // Balanced tree, one pending sibling per level.
-      this.start=floats(n); this.velocity=floats(n); this.mid=floats(n);
+      this.start=floats(n); this.velocity=floats(n);
       this.normal=floats(3); this.dirty=new Uint8Array(n);
       this.radius=floats(n);
       this.sweep=floats(n);
@@ -412,6 +417,7 @@ const FoldContact = (() => {
       for (const x of p) extent=Math.max(extent,Math.abs(x));
       this.roundoff=128*Number.EPSILON*extent;
       this.epsilon=Math.max(this.roundoff,Math.min(1e-4*scale,1e-3*minAltitude));
+      this.medianEdge=scale;
       this.skin=.16*scale;
       this.neighbors=points.map(()=>[]);
       for (const [a,b] of model.edges) {
@@ -517,7 +523,7 @@ const FoldContact = (() => {
     // use zero radius to force a fresh check on the next trial.
     refresh(end) {
       const {start,velocity,center,dirty,radius,sweep}=this;
-      const crowded=this.used>10*start.length;
+      const crowded=this.crowded;
       let changed=false;
       for (let i=0; i<start.length; i+=3) {
         const x=start[i]-center[i], y=start[i+1]-center[i+1], z=start[i+2]-center[i+2];
@@ -545,6 +551,7 @@ const FoldContact = (() => {
 
     // Five entries describe one swept feature pair. In a folded stack a
     // single scan can span several work slices even before subdivision.
+    get crowded() { return this.used>10*this.start.length; }
     get longScan() { return this.used>5*scanBudget; }
 
     *scan(begin,fraction,anyHit,extras) {
