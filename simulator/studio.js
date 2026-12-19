@@ -16,6 +16,7 @@ const textByLanguage={
     gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖动白点折叠 · 滑动空白旋转 · 双指缩放",
     drag:"正在拖动 P{n}",fixed:"固定节点 P{n}",onPanel:"P{n} 属于固定面板",
     keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制",
+    press:"向下拖动橙色点 P{n} 推动各层 · 向上拉开",freeStack:"开启面板接触可传递推力 · 当前各层可相互穿过",
     contactLabel:"面板接触",enableContact:"开启接触，防止穿透，允许贴面滑动和顶推可动面板",disableContact:"关闭接触，允许面板相互穿过",
     contactInvalid:"无法开启接触 · 请先分开相交的面板或还原构型",
     contact:"面板接触 · 可反向拖动分离",slide:"面板接触 · 沿接触面滑动",push:"面板接触 · 正在顶推"
@@ -27,6 +28,7 @@ const textByLanguage={
     gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag a vertex to fold · Swipe background to rotate · Pinch to zoom",
     drag:"Dragging P{n}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
     keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction",
+    press:"Drag orange P{n} down to push the stack · Lift to separate",freeStack:"Turn on contact to push the stack · Layers can currently pass through each other",
     contactLabel:"Panel contact",enableContact:"Prevent crossings and allow panels to slide and push each other",disableContact:"Allow panels to pass through each other",
     contactInvalid:"Contact stays off. Separate intersecting panels or reset the model first.",
     contact:"Panels in contact · Drag back to separate",slide:"Sliding along a contact surface",push:"Pushing another panel"
@@ -34,6 +36,9 @@ const textByLanguage={
 };
 let language="zh", hintKind="idle", hintNode=0;
 let contactEnabled=false;
+// The push demo starts with contact on and keeps its own session setting.
+let stackContact=true;
+const usesContact=(current=model)=>current?.stackLayers ? stackContact : contactEnabled;
 let model, fixedNodes, rows, beta, contact, contactReference, gesture=null, frame=0;
 const touchPoints=new Map();
 
@@ -44,6 +49,10 @@ function showHint(kind="idle",node=0) {
   else delete hint.dataset.error;
   const words=textByLanguage[language];
   if(kind==="idle") {
+    if(model.stackLayers) {
+      hint.textContent=stackContact ? words.press.replace("{n}",model.stackTip) : words.freeStack;
+      return;
+    }
     const support=model.fixedFace==null?words.pin.replace("{n}",model.fixedNode):words.panel;
     hint.textContent=support+" · "+(matchMedia("(pointer:coarse)").matches?words.touch:words.gestures);
     if (menu.value==="custom" && model.faces.length===1) hint.textContent=draftWords[language].single;
@@ -81,14 +90,14 @@ function labelDrawingEntry() {
 function labelContact() {
   const words=textByLanguage[language];
   contactToggle.querySelector("span").textContent=words.contactLabel;
-  contactToggle.title=contactEnabled?words.disableContact:words.enableContact;
-  contactToggle.setAttribute("aria-checked",String(contactEnabled));
+  contactToggle.title=usesContact()?words.disableContact:words.enableContact;
+  contactToggle.setAttribute("aria-checked",String(usesContact()));
 }
 function toggleContact() {
   // Discard an unfinished correction before changing its collision rules.
   // Keep the displayed pose, view and drawing intact.
   if(gesture || job || frame) finish();
-  const enabled=!contactEnabled;
+  const enabled=!usesContact();
   try {
     contact=enabled && model ? new FoldContact(model,camera.points,contactReference) : null;
   } catch {
@@ -96,9 +105,12 @@ function toggleContact() {
     showHint("contactInvalid");
     return;
   }
-  contactEnabled=enabled;
+  if(model?.stackLayers) stackContact=enabled;
+  else {
+    contactEnabled=enabled;
+    try {localStorage.setItem(contactKey,enabled?"on":"off");} catch { /* Session only. */ }
+  }
   labelContact();
-  try {localStorage.setItem(contactKey,enabled?"on":"off");} catch { /* Session only. */ }
   if(editor.active) {
     if(!enabled && editor.error==="overlap") {editor.error=null;editor.update();}
   } else showHint();
@@ -107,6 +119,7 @@ function openEditor() {
   finish();
   menu.value="custom";
   model=null;contact=null;contactReference=null;camera.model=null;camera.drawPattern=()=>editor.draw();
+  labelContact();
   editButton.hidden=true;
   document.getElementById("reset").hidden=true;document.getElementById("export").hidden=true;
   editor.open();
@@ -121,11 +134,11 @@ function activateModel(next) {
   // Drawings have a flat reference for their convex pieces. Other models
   // can start folded. Keep that initial triangulation across switch changes.
   const reference=next.renderPieces ? next.vertices : points;
-  const nextContact=contactEnabled ? new FoldContact(next,points,reference) : null;
+  const nextContact=usesContact(next) ? new FoldContact(next,points,reference) : null;
   editor.leave();camera.drawPattern=null;finish();
   model=next;contact=nextContact;contactReference=reference;
   document.getElementById("reset").hidden=false;document.getElementById("export").hidden=false;
-  editButton.hidden=false;labelDrawingEntry();
+  editButton.hidden=false;labelDrawingEntry();labelContact();
   canvas.setAttribute("aria-label",textByLanguage[language].canvas);
   fixedNodes=FoldSolver.supportNodes(model);
   rows=FoldSolver.constraints(model,null);
@@ -268,13 +281,13 @@ function* dragSteps(node,target) {
           // Multi-part stacks keep the existing independent block solves.
           const spread=!input.system.exact && (input.rows.partCount ?? 1)<=2 && contact.crowded
             ? 2*contact.medianEdge : 0;
-          // Several distant folds on one sheet can be pressing at once.
-          // All of them share the same correction and need no load graph.
-          const protectSheet=!input.parts && !input.system.exact && !spread;
+          // All pressing folds on one sheet share one correction, even
+          // when the broad phase switches smoothing on or off.
+          const protectSheet=input.adaptiveDrag;
           let transfer;
           function* trySlide(first,expand,hints,initial=limit,reference=endpoint) {
             const predict=FoldSolver.slidePredictor(first,beta,delta,step,axes,retry>0,
-              reference,contact.epsilon,spread);
+              reference,contact.epsilon,spread,!!drag.chain);
             if(!predict) return;
             let group=first, hit=initial, corrected, approx, near;
             let stepCap=1, cuts=0, seed, fraction;
@@ -371,7 +384,8 @@ function* dragSteps(node,target) {
               let pushing=!group.members &&
                 predict.pushes(group,camera.points,points,contact.epsilon);
               if(group.other && !pushing && !group.members && !predict.stack && !remote) return input;
-              const batch=predict.stack && group.members && predict.count<predict.limit ? predict.limit : 0;
+              const batch=(predict.multiple || (predict.stack && group.members)) &&
+                predict.count<predict.limit ? predict.limit : 0;
               hit=yield* contact.limit(camera.points,points,scan,true,batch);
               if(hit.fraction===1) {
                 let motion=next.beta;
@@ -688,4 +702,5 @@ try {contactEnabled=localStorage.getItem(contactKey)==="on";} catch { /* Default
 try {savedLanguage=localStorage.getItem("fold-atlas-language") || localStorage.getItem("foldlab-language") || "zh";} catch { /* Use Chinese by default. */ }
 setLanguage(savedLanguage);
 if (location.hash==="#draw") menu.value="custom";
+else if (location.hash==="#stack") menu.value="stack";
 loadModel();

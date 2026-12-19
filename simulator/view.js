@@ -161,7 +161,8 @@ class FoldView {
     new ResizeObserver(()=>this.draw()).observe(canvas);
   }
   reset() {
-    [this.yaw,this.pitch]=this.model?.initialView || [.56,.78];this.zoom=1;
+    [this.yaw,this.pitch]=this.model?.initialView || [.56,.78];
+    this.zoom=this.model?.initialZoom || 1;
     this.selected=null;this.hovered=null;this.target=null;
     this.clearGuide();
     this.draw();
@@ -269,9 +270,12 @@ class FoldView {
       }
       return false;
     }));
-    projected.forEach(([x,y],i) => {
+    // Dense stacks have several visible tips within one marker width.
+    // Paint the indicated tip last, without changing the hit test.
+    const top=model.stackTip && (this.selected || this.hovered || model.stackTip);
+    const drawNode=([x,y],i)=>{
       if (!this.visible[i]) return;
-      const id=i+1, active=id===this.selected || id===this.hovered;
+      const id=i+1, active=id===this.selected || id===this.hovered || id===top;
       if (support.includes(id)) {
         circle(x,y,5,"#fbf3db","#856c42");
         ctx.fillStyle="#856c42";ctx.fillRect(x-1.5,y-1.5,3,3);
@@ -284,7 +288,9 @@ class FoldView {
         const label=(support.includes(id)?this.fixedPointLabel+" ":"")+"P"+id;
         ctx.strokeText(label,x+10,y-7);ctx.fillStyle="#395a46";ctx.fillText(label,x+10,y-7);
       }
-    });
+    };
+    for (let i=0;i<projected.length;i++) if (i+1!==top) drawNode(projected[i],i);
+    if (top) drawNode(projected[top-1],top-1);
     if (this.dragPointer) this.drawGuide();
     // A compact triad uses the exact camera rotation of the mesh.
     const ox=38, oy=h-53, axes=[[1,0,0],[0,1,0],[0,0,1]];

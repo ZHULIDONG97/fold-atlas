@@ -210,13 +210,14 @@ test("cancelling a partial refit cannot leave gaps in the next swept bounds",()=
 
 // Run the actual view, pointer handlers, predictor and corrector. Only the
 // canvas drawing surface and the browser frame clock are simulated.
-function studio(storage,clockStep=15) {
+function studio(storage,clockStep=15,hash="") {
   const nodes={}, frames=new Map(), noop=()=>{};
   const ctx=new Proxy({},{get:(o,k)=>o[k]??noop});
   function element() {
     const listeners={}, attrs={}, label={};
     return {
       addEventListener(type,f) { (listeners[type]??=[]).push(f); },
+      change(value) { this.value=value; for (const f of listeners.change||[]) f(); },
       click() { for (const f of listeners.click||[]) f(); },
       pointer(type,x,y,pointerId=1,pointerType="mouse") {
         for (const f of listeners[type]||[]) f({button:0,pointerId,pointerType,clientX:x,clientY:y});
@@ -235,7 +236,7 @@ function studio(storage,clockStep=15) {
     "cancelAnimationFrame","matchMedia","location","performance","localStorage",files.map(read).join("\n")+
     "\nreturn {camera,activateModel,correctToward,canvas,editor,solver:FoldSolver,guard:()=>contact,hint:()=>hintKind}")(
       doc,element(),class {observe(){}},f=>{frames.set(++seq,f);return seq;},i=>frames.delete(i),
-      ()=>({matches:false}),{hash:""},{now:()=>time+=clockStep},storage);
+      ()=>({matches:false}),{hash},{now:()=>time+=clockStep},storage);
   return {...app,frames,nodes,toggle:nodes["contact-toggle"],
     tick(){const list=[...frames.values()]; frames.clear(); list.forEach(f=>f());}};
 }
@@ -1428,10 +1429,10 @@ test("remote drags keep the folded grid moving in both normal directions beside 
 
 // A folded 12 × 12 checkerboard with several simultaneous contacts.
 // Only master positions are stored, keyed by their one-based vertex IDs.
-function foldedChecker() {
-  const positions=JSON.parse(readFileSync(join(__dirname,"fixtures/checker-contact.json"),"utf8"));
+function foldedChecker(fixture="checker-contact",initialView=[2.72856,.63729]) {
+  const positions=JSON.parse(readFileSync(join(__dirname,"fixtures",fixture+".json"),"utf8"));
   const source=models.checker;
-  const m={...source,initialBeta:source.initialBeta.slice(),initialView:[2.72856,.63729]};
+  const m={...source,initialBeta:source.initialBeta.slice(),initialView};
   m.masterVertex.forEach((v,i)=>{
     for(let k=0;k<3;k++) m.initialBeta[3*i+k]=positions[v+1][k]-m.vertices[v][k];
   });
@@ -1519,6 +1520,58 @@ test("a touch drag at the overlapping checker corner can use the starting tangen
   canvas.pointer("pointerup",tx,ty,1,"touch");
 });
 
+// A more tightly folded checkerboard. Several pairs have less than
+// 1e-7 of clearance left above the continuous detector's minimum gap.
+test("a tightly folded sheet starts moving in all eight directions with contact enabled",()=>{
+  const m=foldedChecker("checker-tight",[.56,.78]), app=contactStudio();
+  const {camera}=app, ref=new FoldContact(m,m.vertices);
+  for (let i=0;i<8;i++) {
+    app.activateModel(m);
+    const before=camera.points;
+    assert.ok(app.guard().crowded);
+    const [x,y]=camera.projected[24], angle=i*Math.PI/4;
+    const target=[x+8*Math.cos(angle),y+8*Math.sin(angle)];
+    assert.equal(camera.pick(x,y),25);
+    app.correctToward(25,target);
+    const [u,v]=camera.projected[24];
+    assert.ok(Math.hypot(target[0]-u,target[1]-v)<7,"direction "+i);
+    assert.ok(S.edgeError(m,camera.points)<=1e-4);
+    assert.equal(finish(ref.limit(before,camera.points,false,true)).fraction,1);
+    for (const pin of S.supportNodes(m)) assert.deepEqual(camera.points[pin-1],before[pin-1]);
+  }
+});
+
+test("a sustained touch drag survives a change of contact density and can reverse",()=>{
+  const m=foldedChecker("checker-tight",[.56,.78]), app=studio(undefined,.001);
+  const {camera,canvas}=app;
+  app.activateModel(m);
+  app.toggle.click();
+  const start=camera.points, ref=new FoldContact(m,start,m.vertices);
+  const [x,y]=camera.projected[45];
+  assert.ok(app.guard().crowded);
+  canvas.pointer("pointerdown",x,y,1,"touch");
+  assert.equal(camera.selected,46);
+  function move(tx,ty) {
+    const before=camera.points;
+    const distance=()=>Math.hypot(tx-camera.projected[45][0],ty-camera.projected[45][1]);
+    const d=distance();
+    canvas.pointer("pointermove",tx,ty,1,"touch");
+    app.tick();
+    assert.ok(distance()<d-.035,"the pick should keep approaching the pointer");
+    assert.ok(S.edgeError(m,camera.points)<=1e-4);
+    assert.equal(finish(ref.limit(before,camera.points,false,true)).fraction,1);
+    for (const pin of S.supportNodes(m)) assert.deepEqual(camera.points[pin-1],start[pin-1]);
+  }
+  for (let t=1;t<=8;t++) move(x+5*t,y);
+  assert.ok(!app.guard().crowded);
+  const [u,v]=camera.projected[45];
+  assert.ok(u>x+3);
+  move(u-4,v);
+  assert.ok(camera.projected[45][0]<u-.5);
+  canvas.pointer("pointerup",u-4,v,1,"touch");
+  assert.equal(camera.selected,null);
+});
+
 // Two arms of a drawing fold back over the same support. The upper
 // arm has a handle one crease away from the contact. Optionally divide
 // the arms into triangles without changing the initial cross-section.
@@ -1575,3 +1628,120 @@ for(const [n,rows,gap] of [[1,1,.000204],[11,5,.0000408]]) {
     for(const i of receiver) assert.deepEqual(released[i],pushed[i]);
   });
 }
+
+// In these weak directions a fixed damping term barely moves the pick,
+// or correction cancels the seed. Replay full pointer events with contact.
+for (const [fixture,id,k,minAdvance] of [
+  ["checker-contact",47,7,1], ["checker-contact",9,3,3.6], ["checker-tight",5,6,.6]
+]) test("a weak checker drag keeps forward motion at P"+id,()=>{
+  const tight=fixture==="checker-tight";
+  const m=foldedChecker(fixture,tight?[.56,.78]:undefined);
+  const app=studio(undefined,.001), {camera,canvas}=app;
+  app.toggle.click();
+  app.activateModel(m);
+  if (!tight) {camera.zoom*=85.485/camera.scale;camera.draw();}
+  const start=camera.points, ref=new FoldContact(m,start,m.vertices);
+  assert.ok(app.guard().epsilon>0);
+  const [x,y]=camera.projected[id-1], dx=Math.cos(k*Math.PI/4), dy=Math.sin(k*Math.PI/4);
+  canvas.pointer("pointerdown",x,y);
+  assert.equal(camera.selected,id);
+  let stopped=false;
+  function move(u,v) {
+    const before=camera.points;
+    canvas.pointer("pointermove",u,v);
+    app.tick();
+    assert.ok(!stopped || before!==camera.points,"two consecutive stalls");
+    stopped=before===camera.points;
+    assert.ok(S.edgeError(m,camera.points)<=1e-4);
+    assert.equal(finish(ref.limit(before,camera.points,false,true)).fraction,1);
+    for (const pin of S.supportNodes(m)) assert.deepEqual(camera.points[pin-1],start[pin-1]);
+  }
+  for (let t=1;t<=10;t++) move(x+dx*(5*t),y+dy*(5*t));
+  const [u,v]=camera.projected[id-1], forward=(u-x)*dx+(v-y)*dy;
+  assert.ok(forward>minAdvance,"projected advance "+forward);
+  for (let t=1;t<=3;t++) move(u-dx*(5*t),v-dy*(5*t));
+  const [a,b]=camera.projected[id-1];
+  assert.ok((a-u)*dx+(b-v)*dy<0,"reverse drag should release");
+  canvas.pointer("pointerup",u-15*dx,v-15*dy);
+});
+
+test("a direct link opens the stack demo with contact enabled",()=>{
+  const app=studio(undefined,15,"#stack");
+  assert.equal(app.nodes.model.value,"stack");
+  assert.equal(app.camera.model.stackLayers,8);
+  assert.ok(app.guard());
+});
+
+test("the stack demo keeps its own contact choice and restores the drawing preference",()=>{
+  const data=new Map(), storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const app=studio(storage), {nodes,toggle,camera}=app;
+  nodes.model.change("stack");
+  assert.equal(toggle.getAttribute("aria-checked"),"true");
+  assert.equal(camera.model.stackLayers,8);
+  assert.match(nodes.hint.textContent,/P2/);
+  nodes.language.click();
+  assert.match(nodes.hint.textContent,/push the stack/);
+  toggle.click();
+  assert.equal(app.guard(),null);
+  assert.equal(data.has("foldatlas-contact"),false);
+  nodes.model.change("tray");
+  assert.equal(toggle.getAttribute("aria-checked"),"false");
+  toggle.click();
+  const stored=[...data];
+  nodes.model.change("stack");
+  assert.equal(toggle.getAttribute("aria-checked"),"false");
+  nodes.model.change("custom");
+  assert.ok(app.editor.active);
+  assert.equal(toggle.getAttribute("aria-checked"),"true");
+  assert.deepEqual([...data],stored);
+});
+
+test("the eight-layer gallery stack can be picked, pushed, released and reset",()=>{
+  const n=8;
+  const app=studio(undefined,.001), {camera,canvas,nodes}=app;
+  nodes.model.change("stack");
+  const m=camera.model, {parts,partCount}=S.constraints(m,null);
+  assert.equal(m.stackLayers,n);
+  assert.equal(partCount,n);
+  const k=m.stackTip-1, [x,y]=camera.projected[k], start=camera.points;
+  const guard=new FoldContact(m,start,m.vertices);
+  assert.ok(guard.epsilon>0 && app.guard());
+  assert.equal(camera.pick(x,y),k+1);
+  assert.equal(finish(guard.limit(start,start)).fraction,1);
+  const step=dy=>{
+    canvas.pointer("pointermove",x,y+dy);
+    for(let i=0;i<40 && app.frames.size;i++){
+      const prev=camera.points;
+      app.tick();
+      if(prev===camera.points) continue;
+      assert.ok(S.edgeError(m,camera.points)<=1e-4);
+      if(app.guard()) assert.equal(finish(guard.limit(prev,camera.points,false,true)).fraction,1);
+      for(const id of S.supportNodes(m)) assert.deepEqual(camera.points[id-1],start[id-1]);
+    }
+    assert.equal(app.frames.size,0);
+    return camera.points;
+  };
+  canvas.pointer("pointerdown",x,y);
+  assert.equal(camera.selected,k+1);
+  step(4);
+  const pressed=step(8);
+  assert.equal(app.hint(),"push");
+  const moved=new Set();
+  parts.forEach((part,i)=>{
+    if(part && pressed[i][2]<start[i][2]-.001) moved.add(part);
+  });
+  assert.equal(moved.size,n);
+  const lifted=step(-4);
+  assert.ok(lifted[k][2]>pressed[k][2]+.001);
+  parts.forEach((part,i)=>{if(part!==parts[k]) assert.deepEqual(lifted[i],pressed[i]);});
+  canvas.pointer("pointerup",x,y-4);
+  nodes.reset.click();
+  assert.deepEqual(camera.points,start);
+  app.toggle.click();
+  canvas.pointer("pointerdown",x,y);
+  assert.equal(app.guard(),null);
+  const free=step(4);
+  assert.ok(free[k][2]<start[k][2]-.001);
+  parts.forEach((part,i)=>{if(part!==parts[k]) assert.deepEqual(free[i],start[i]);});
+  canvas.pointer("pointerup",x,y+4);
+});

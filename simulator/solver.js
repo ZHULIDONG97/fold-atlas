@@ -217,7 +217,53 @@ const FoldSolver = (() => {
       motionWeight = Math.min(1, Math.max(0.2, 4*gain));
       for (let i = 0; i < direction.length; i++) direction[i] /= gain;
     }
-    return {system, direction, picked, motionWeight, parts: rows.parts, basis: model.masterRows, rows};
+    // Only connected Gauss-Newton sheets need help tracking weak directions.
+    // Leave exact corrections and independently movable parts unchanged.
+    return {system, direction, picked, motionWeight, parts: rows.parts, basis: model.masterRows, rows,
+      adaptiveDrag: !system.exact && !rows.parts};
+  }
+
+  // The two tangent back-solves already give the 2x2 response at the
+  // picked point. Only relax tracking damping for a weak forward response.
+  function trackingDamping(input, eta, x, y, A, b, C, du, dv) {
+    const a=A+eta, c=C+eta, det=a*c-b*b, mag=Math.hypot(du,dv);
+    if (!(det>0 && mag>0)) return eta;
+    const U=du/mag, V=dv/mag;
+    const rate=1-eta*((c*U-b*V)*U+(a*V-b*U)*V)/det;
+    const goal=.025;
+    if (!(rate<goal)) return eta;
+
+    // Measure the full vertex motion in BᵀB, including dependent vertices.
+    let xx=dot(x,x), yy=dot(y,y), xy=dot(x,y);
+    for (const r of input.system.factor.extra || []) {
+      for (let k=0;k<3;k++) {
+        let h=0, j=0;
+        for (let m=0;m<r.index.length;m++) {
+          h+=r.coef[m]*x[3*r.index[m]+k];
+          j+=r.coef[m]*y[3*r.index[m]+k];
+        }
+        xx+=h*h; yy+=j*j; xy+=h*j;
+      }
+    }
+    // The damped equations split the response into vertex motion and
+    // linearized strain. Avoid amplifying directions dominated by strain.
+    const E=A*U*U+2*b*U*V+C*V*V, moving=xx*U*U+2*xy*U*V+yy*V*V;
+    const fraction=E>0 ? Math.min(1,Math.max(0,moving/E)/.08) : 0;
+    const ceiling=Math.max(1,128*fraction**2);
+    if (ceiling===1) return eta;
+    const budget=1.15**2/input.motionWeight;
+    let low=eta/ceiling, high=eta, chosen=eta;
+    // Search the 2x2 system only. No new sparse factorization.
+    for (let j=0;j<10;j++) {
+      const t=j ? Math.sqrt(low*high) : low, P=A+t, Q=C+t, D=P*Q-b*b;
+      if (!(D>0)) {low=t;continue;}
+      const X=(Q*U-b*V)/D, Y=(P*V-b*U)/D;
+      const proj=1-t*(U*X+V*Y);
+      const cost=X*X*xx+Y*Y*yy+2*X*Y*xy;
+      if (cost>budget || proj>goal) low=t;
+      else {chosen=t;high=t;if (!j) break;}
+    }
+    return chosen;
   }
 
   // C reads the picked point in the view plane, G = BᵀB measures motion of
@@ -252,7 +298,7 @@ const FoldSolver = (() => {
       // In a nearly flat triangulation, normal motion is weakly constrained
       // by J. Penalize relative displacement along edges on crowded folds.
       // The same sparse blocks already contain both ends of every edge.
-      const {hessian} = sparse.evaluate(tangent, pose, null, 0, true, tau*spread*spread);
+      const {hessian} = sparse.evaluate(tangent, pose, null, 0, true, {smoothing:tau*spread*spread});
       l = sparse.cholesky(hessian, tau, n, tangent, buffer);
       if (!l) return null;
     }
@@ -270,15 +316,17 @@ const FoldSolver = (() => {
       return value;
     }
     const [u,v] = axes, x = response(u), y = response(v);
-    const a = component(x,u)+eta, b = component(x,v), c = component(y,v)+eta;
-    const det = a*c-b*b;
+    const A=component(x,u), b=component(x,v), C=component(y,v);
+    const du=dot(delta,u), dv=dot(delta,v);
+    const damping = input.adaptiveDrag && !retry && !endpoint
+      ? trackingDamping(input, eta, x, y, A, b, C, du, dv) : eta;
+    const a=A+damping, c=C+damping, det=a*c-b*b;
     if (!(det > 0) || !Number.isFinite(det)) return null;
     // A remote impact can be caused by the nonlinear correction alone.
     // In that case project the free endpoint which actually hit the panel.
     // Its Jacobian supplies the response, without applying the drag twice.
     let seed = endpoint;
     if (!seed) {
-      const du = dot(delta,u), dv = dot(delta,v);
       const alpha = scale*(du*c-dv*b)/det, gamma = scale*(dv*a-du*b)/det;
       seed = vector(n);
       for (let i = 0; i < n; i++) seed[i] = beta[i]+alpha*x[i]+gamma*y[i];
@@ -479,14 +527,15 @@ const FoldSolver = (() => {
 
   // All trials start at the same accepted pose. Discard the active set as
   // soon as the step ends, including on cancellation or direction reversal.
-  function slidePredictor(input, beta, delta, scale, axes, retry, endpoint = null, epsilon = 0, spread = 0) {
+  function slidePredictor(input, beta, delta, scale, axes, retry, endpoint = null, epsilon = 0, spread = 0, continuing = false) {
     const prediction = tangentPrediction(input, beta, delta, scale, axes, retry, true, endpoint, spread);
     if (!prediction) return null;
-    // Keep large sheets on the smaller budget. Only compact models with
-    // at least three independent parts need the wider contact graph.
+    // A folded sheet may need several normals at each fold. Only compact
+    // models with independent parts need the wider contact graph.
     const canStack=input.rows.partCount>2 && input.system.n<=3*48;
     const stack=!!input.other && canStack;
-    const limit=stack ? 64 : input.system.n<=3*24 ? 24 : 12;
+    const sheet=input.adaptiveDrag;
+    const limit=stack ? 64 : sheet || input.system.n<=3*24 ? 24 : 12;
     const contacts=[], cache={limit}, d=difference(prediction.seed,beta);
     let previous = null, distance;
     const add = (plane, drift, fraction, active, estimate, primary, mapped=contactRow(active,plane)) => {
@@ -504,9 +553,9 @@ const FoldSolver = (() => {
         loss = Math.min(estimate/magnitude,Math.max(0,approach)/8);
       }
       // Keep a small reserve even when one sheet is folded back onto
-      // itself. Use the normal-motion tolerance for that reserve. Two
-      // independent parts and dense patches use the larger joint margin.
-      const reserve = active.clearance || (spread ? .1 : .01)*epsilon;
+      // itself. Smoothing a single sheet must not increase its clearance
+      // demand at every fold. Independent parts keep the joint margin.
+      const reserve = active.clearance || (spread && active.parts ? .1 : .01)*epsilon;
       const base = (reserve-0.9*plane.room)/magnitude;
       // A shortened prediction scales the displacement but not the gap
       // lost in correction. Express positive clearance in step units.
@@ -552,7 +601,7 @@ const FoldSolver = (() => {
       // A new independent part always needs its own verified blocking hit.
       if (more && drift) for (const extra of more) {
         if (!previous || contacts.length>=predict.limit) break;
-        if (extra.vertices.some(i=>active.parts[i] && !included(active,active.parts[i]))) continue;
+        if (active.parts && extra.vertices.some(i=>active.parts[i] && !included(active,active.parts[i]))) continue;
         const mapped=contactRow(active,extra);
         if (!mapped) continue;
         let closing=0;
@@ -564,46 +613,24 @@ const FoldSolver = (() => {
       if (previous && fraction<1) {
         for (let i=0;i<previous.length;i++) previous[i]=beta[i]+fraction*(previous[i]-beta[i]);
       }
+      // A sustained push can change its first hit between frames. Keep
+      // single, isolated impacts on the original correction.
+      if (previous && sheet && (spread || continuing || contacts.length>1)) {
+        predict.multiple=true;
+        predict.correct.offsets ??= contactOffsets(input.system,beta);
+      }
       return previous;
     };
     predict.stack=stack;
+    predict.multiple=false;
     predict.limit=limit;
     predict.count=0;
     predict.features=()=>contacts.map(c=>c.plane.feature);
     // The edge correction can close a gap that the prediction just opened.
     // Reuse the current LM factor only for normals the correction violates.
     // These multipliers belong to one LM step, never to the pressure graph.
-    predict.correct=(l,rows,pose,step)=>{
-      const cuts=[], bounds=[], cache={limit:contacts.length};
-      let d=step, contactWork=0;
-      for (let k=0;k<contacts.length;k++) {
-        let worst=1e-12, binding, bound;
-        for (let j=0;j<contacts.length;j++) {
-          const c=contacts[j];
-          if (!k) {
-            // Only d changes as cuts enter this LM solve. A shortened
-            // seed can lack the reserve, so leave zero motion feasible.
-            let slack=-c.base;
-            for (let i=0;i<pose.length;i++) slack+=c.row[i]*(pose[i]-beta[i]);
-            bounds[j]=-Math.max(0,slack);
-          }
-          const miss=bounds[j]-dot(c.row,d);
-          if (miss>worst) {worst=miss;binding=c;bound=bounds[j];}
-        }
-        if (!binding || cuts.some(c=>c.row===binding.row)) break;
-        const {row}=binding, response=sparse.solve(l,row,rows);
-        for (let i=0;i<response.length;i++) response[i]=-response[i];
-        const gram=cuts.map(c=>dot(row,c.response));
-        gram.push(dot(row,response));
-        cuts.push({row,response,gram,bound,motion:dot(row,step)});
-        const projected=projectContacts(step,cuts.length>1 ? norm(step) : 0,cuts,cache);
-        if (!projected) break;
-        d=projected;
-        contactWork=0;
-        for (const c of cuts) contactWork+=c.lambda*c.bound;
-      }
-      return {d,contactWork};
-    };
+    predict.correct=(l,rows,pose,step)=>correctionCuts(contacts,beta,l,rows,pose,step);
+    predict.correct.contacts=contacts;
     // The first hit may be a fixed support. Any binding contact can carry
     // pressure once the corrected panels move together along its normal.
     predict.pushes=(group,from,to,epsilon)=>contacts.some(c=>
@@ -657,8 +684,85 @@ const FoldSolver = (() => {
     return predict;
   }
 
+  function correctionCuts(contacts,beta,l,rows,pose,step) {
+    const cuts=[], bounds=[], cache={limit:contacts.length};
+    let d=step, contactWork=0;
+    for (let k=0;k<contacts.length;k++) {
+      let worst=1e-12, binding, bound;
+      for (let j=0;j<contacts.length;j++) {
+        const c=contacts[j];
+        if (!k) {
+          // Only d changes as cuts enter this LM solve. A shortened
+          // seed can lack the reserve, so leave zero motion feasible.
+          let slack=-c.base;
+          for (let i=0;i<pose.length;i++) slack+=c.row[i]*(pose[i]-beta[i]);
+          bounds[j]=-Math.max(0,slack);
+        }
+        if (c.soft && cuts.some(v=>v.row===c.row)) continue;
+        const miss=bounds[j]-dot(c.row,d);
+        if (miss>worst) {worst=miss;binding=c;bound=bounds[j];}
+      }
+      if (!binding || cuts.some(c=>c.row===binding.row)) break;
+      const {row}=binding, response=sparse.solve(l,row,rows);
+      for (let i=0;i<response.length;i++) response[i]=-response[i];
+      const gram=cuts.map(c=>dot(row,c.response));
+      gram.push(dot(row,response)+(binding.soft||0));
+      cuts.push({row,response,gram,bound,motion:dot(row,step),soft:binding.soft});
+      const projected=projectContacts(step,cuts.length>1 ? norm(step) : 0,cuts,cache);
+      if (!projected) break;
+      d=projected;
+      contactWork=0;
+      for (const c of cuts) contactWork+=c.lambda*(c.soft?dot(c.row,d):c.bound);
+    }
+    return {d,contactWork};
+  }
+
+  // Keep the component towards the pointer one-sided. It never asks
+  // to go farther than this particular shortened, projected seed.
+  function setupDirection(input,beta,delta,scale) {
+    if (!input.adaptiveDrag) return null;
+    const length=norm(delta), picked=input.picked, mag=norm(picked.coef);
+    if (!(length>0 && mag>0)) return null;
+    const axis=delta.map(v=>v/length);
+    return {beta,axis,unit:length*scale/mag,mag};
+  }
+
+  function protectDirection(input,seed,protect) {
+    const anchor=input.anchor, picked=input.picked;
+    const {axis,beta,unit,mag}=anchor;
+    // Read only the picked point. Allocate the linear row lazily, once
+    // per pointer target, even if the slide solver tries several seeds.
+    let reach=0;
+    for (let j=0;j<picked.index.length;j++) for (let k=0;k<3;k++) {
+      const i=3*picked.index[j]+k;
+      reach+=axis[k]*picked.coef[j]/mag*(seed[i]-beta[i]);
+    }
+    if (!(reach>0 && reach<=.15*unit)) return protect;
+    if (!anchor.row) {
+      const row=anchor.row=vector(input.system.n);
+      for (let j=0;j<picked.index.length;j++) for (let k=0;k<3;k++)
+        row[3*picked.index[j]+k]=axis[k]*picked.coef[j]/mag;
+    }
+    // Soft, unilateral floor for weak forward seeds. A contact row
+    // stays hard. Damping retries and late iterations can give up this
+    // preference without changing the original contact / edge tests.
+    const base=Math.min(.35*reach,.025*unit);
+    const row=anchor.row, soft=5/input.system.vertexScale;
+    const all=[...(protect?.contacts||[]),{row,base,soft}];
+    const guarded=(l,system,pose,step,it,attempt)=>{
+      if (it>3 || attempt>0) return protect ? protect(l,system,pose,step) : {d:step,contactWork:0};
+      return correctionCuts(all,beta,l,system,pose,step);
+    };
+    // Only the smallest motions risk being erased by the accepted
+    // residual of the starting pose. Reuse the existing capped offset.
+    guarded.offsets=protect?.offsets || (reach<=.025*unit
+      ? (anchor.offsets??=contactOffsets(input.system,beta)) : null);
+    return guarded;
+  }
+
   function* correctDrag(input, beta, delta, scale, accept, valid, axes = null, retry = false) {
     const {system, direction} = input;
+    input.anchor=axes && !retry ? setupDirection(input,beta,delta,scale) : null;
     let seed;
     if (axes) {
       seed = tangentPrediction(input, beta, delta, scale, axes, retry)?.seed;
@@ -685,6 +789,7 @@ const FoldSolver = (() => {
     // Further unconstrained residual reduction can undo a near-flat fold.
     const lambda = system.modal ? 1e-6 : 1e-8;
     const gnDrag = projected && !system.exact ? input : null;
+    if (gnDrag && input.anchor) protect=protectDirection(input,seed,protect);
     return correctSteps(seed, system, lambda, false, system.modal && !protect ? null : accept, valid, gnDrag, protect, budget);
   }
 
@@ -944,9 +1049,23 @@ const FoldSolver = (() => {
     return norm2;
   }
 
+  // At many simultaneous contacts even a small residual in the accepted
+  // pose can move distant folds when corrected towards zero. Constrain
+  // the change in residual instead, carrying at most one convergence
+  // tolerance into this trial. Rest lengths and the absolute edge test
+  // stay unchanged. Never use an unfinished iterate as the reference.
+  function contactOffsets(rows,beta) {
+    const offsets=vector(rows.count);
+    const {residual}=sparse.evaluate(rows,beta,beta,0,false,{record:offsets});
+    const cap=residualTolerance(rows.count,rows.scale);
+    if (residual>cap) for (let i=0;i<offsets.length;i++) offsets[i]*=cap/residual;
+    return offsets;
+  }
+
   const sparse = {
     // Without a reference pose the predictor needs only the tangent Hessian.
-    evaluate(rows, beta, start=null, lambda=0, derivatives=true, smoothing=0) {
+    evaluate(rows, beta, start=null, lambda=0, derivatives=true, options=null) {
+      const smoothing=options?.smoothing, offsets=options?.offsets, record=options?.record;
       const tangent = start === null, exact = !tangent && rows.exact;
       const {count, u, p, n, indices} = rows, s = rows.factor, slots = s.edgeSlots;
       const gradient = derivatives && !tangent ? vector(n) : null;
@@ -963,7 +1082,9 @@ const FoldSolver = (() => {
         }
         // r = |d|² - |p|² and dr/dβ_m = 2 d u_m. Add 2r to the diagonal
         // of the outer product only for the exact Hessian.
-        const residual = tangent ? 0 : (dx*dx-a*a) + (dy*dy-b*b) + (dz*dz-c*c);
+        let residual = tangent ? 0 : (dx*dx-a*a) + (dy*dy-b*b) + (dz*dz-c*c);
+        if (record) record[i]=residual;
+        if (offsets) residual-=offsets[i];
         squares += residual*residual;
         if (!derivatives) continue;
         if (!tangent) for (let x = first; x < last; x++) {
@@ -1135,6 +1256,8 @@ const FoldSolver = (() => {
     }
   }
 
+  const residualTolerance=(count,scale)=>1e-6*Math.sqrt(count)*scale;
+
   // accept allows an early exit. valid guards normal convergence when the
   // caller also requires an absolute error bound, e.g. on very short edges.
   function* correctSteps(start, rows, lambda = 1e-6, captureStates = false, accept = null, valid = null, gnDrag = null, protect = null, budget = Infinity) {
@@ -1144,12 +1267,13 @@ const FoldSolver = (() => {
     const scale = rows.sparse ? rows.scale
       : Math.max(1, ...rows.map(row => Math.max(norm(row.p)*norm(row.q), Math.abs(row.offset))));
     const metric = rows.factor?.metric, modalMetric = rows.modal && !!metric;
-    const residualLimit = rows.residualLimit ?? 1e-6*Math.sqrt(count)*scale;
+    const residualLimit = rows.residualLimit ?? residualTolerance(count,scale);
+    const reference = protect?.offsets ? {offsets:protect.offsets} : null;
     const smallResidual = r => r <= residualLimit;
     const squaredMotion = v => dot(v,v) + (metric ? extraNorm(rows.factor.extra, v) : 0);
     let beta = start.slice(), mu, muMin, muMax;
     for (let iter = 1; iter <= 300; iter++) {
-      const {f, residual, gradient, hessian} = evaluate(rows, beta, start, lambda, true);
+      const {f, residual, gradient, hessian} = evaluate(rows, beta, start, lambda, true, reference);
       // A gradient is a covector. Its modal norm is ||L⁻¹g|| for G = LLᵀ.
       const g = modalMetric ? gradient.slice() : gradient;
       if (modalMetric && !forwardMetric(rows.factor, g, 3)) throw Error("顶点位移矩阵分解失败。");
@@ -1183,16 +1307,16 @@ const FoldSolver = (() => {
         if (l) {
           let d = (rows.sparse ? sparse.solve : newtonStep)(l, gradient, rows);
           let contactWork=0;
-          if (protect) ({d,contactWork}=protect(l,rows,beta,d));
+          if (protect) ({d,contactWork}=protect(l,rows,beta,d,iter,attempt));
           const stepNorm2 = squaredMotion(d);
           const stepSize = metric && !modalMetric ? norm(d) : Math.sqrt(stepNorm2);
           const betaSize = modalMetric ? Math.sqrt(squaredMotion(beta)) : norm(beta);
           if (stepSize/Math.max(1, betaSize) <= 1e-6) return finish('步长');
           const trial = vector(n);
           for (let i = 0; i < n; i++) trial[i] = beta[i]+d[i];
-          const trialState = evaluate(rows, trial, start, lambda, false);
+          const trialState = evaluate(rows, trial, start, lambda, false, reference);
           const reduction = f-trialState.f;
-          // With active contact rows (H + μG)d = -g + Aᵀλ, and λᵀAd = λᵀb.
+          // With (H + μG)d = -g + Aᵀλ, use λᵀAd. Only hard active rows give Ad=b.
           const predicted = 0.5*(mu*stepNorm2-dot(gradient,d)-contactWork);
           const rho = predicted > 0 ? reduction/predicted : -Infinity;
           if (rho > 1e-4 && reduction > 0) {

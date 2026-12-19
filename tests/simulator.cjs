@@ -32,7 +32,8 @@ test("default and solver selection for the built-in models", () => {
     assert.equal(rows.sparse, true, name);
     assert.equal(rows.exact, small, name);
     assert.equal(rows.muFloor, small ? 0.05 : 0, name);
-    assert.equal(rows.modal, small, name);
+    // The stack is built directly from its crease pattern, without a modal basis.
+    assert.equal(rows.modal, small && name!=="stack", name);
   }
 });
 
@@ -149,6 +150,8 @@ test("a projected tray drag uses the motion of both corners and the original exa
 
 test("unstable elimination order can change masters without changing rigid panels", () => {
   const model = C.build(grid(16, (i,j) => (16*i+j)%5 === 0));
+  const rows = S.constraints(model, null);
+  assert.equal(S.dragInput(model, rows, model.masterVertex[0]+1).adaptiveDrag, true);
   assert.equal(model.free, 82);
   for (const row of model.masterRows) for (const value of row.coef) assert.ok(Math.abs(value) <= 4);
   const points = S.coordinates(model, model.initialBeta.map((_,i) => Math.sin(i)));
@@ -209,6 +212,7 @@ test("a fixed panel separates a folded strip and a projected user drawing", () =
   assert.ok(direction);
   assert.notEqual(input.system, rows);
   assert.equal(input.system.exact, false);
+  assert.equal(input.adaptiveDrag, false);
   model.masterVertex.forEach((v, i) => { if (model.vertices[v][0] >= 1) assert.equal(direction[i], 0); });
   const before = S.coordinates(model, model.initialBeta);
   const beta = projectedStep(model, input, model.initialBeta);
@@ -217,6 +221,7 @@ test("a fixed panel separates a folded strip and a projected user drawing", () =
   for (let i = 0; i < after.length; i++) if (before[i][0] >= 1) assert.deepEqual(after[i], before[i]);
   const checker = models.checker, full = S.constraints(checker, null);
   assert.equal(S.dragInput(checker, full, 1).system, full);
+  assert.equal(S.dragInput(checker, full, 1).adaptiveDrag, true);
 });
 
 function projectedStep(model, input, beta) {
