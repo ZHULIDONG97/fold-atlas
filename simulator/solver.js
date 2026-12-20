@@ -302,12 +302,12 @@ const FoldSolver = (() => {
       l = sparse.cholesky(hessian, tau, n, tangent, buffer);
       if (!l) return null;
     }
-    const rhs = vector(n), {index, coef} = picked;
+    const {index, coef} = picked;
     function response(axis) {
-      // sparse.solve takes a gradient and solves with its negative.
+      const rhs = vector(n);
       for (let j = 0; j < index.length; j++) for (let k = 0; k < 3; k++)
-        rhs[3*index[j]+k] = -tau*coef[j]*axis[k];
-      return sparse.solve(l, rhs, system);
+        rhs[3*index[j]+k] = tau*coef[j]*axis[k];
+      return sparse.solveInPlace(l, rhs, system);
     }
     function component(v, axis) {
       let value = 0;
@@ -335,10 +335,9 @@ const FoldSolver = (() => {
     // With M = τ (H + τG)⁻¹ for the chosen tangent Hessian, the inverse point objective is
     // P = M - Y (CY + ηI)⁻¹ Yᵀ. Only solve for a newly blocking row.
     function responseToContact(row, group) {
-      for (let i = 0; i < n; i++) rhs[i] = -tau*row[i];
       // The contact row has no entries outside the participating blocks.
-      const z = sparse.solve(l, rhs, group);
-      const r = dot(row,x), s = dot(row,y);
+      const z = solveLocal(l, row, group, tau);
+      const r = localDot(row,x), s = localDot(row,y);
       const px = (c*r-b*s)/det, py = (a*s-b*r)/det;
       for (let i = 0; i < n; i++) z[i] -= px*x[i]+py*y[i];
       return z;
@@ -508,20 +507,41 @@ const FoldSolver = (() => {
     return (drive < -tol && response > tol) || (!other && response < -tol && drive > tol);
   }
 
+  // Contact normals and the drag floor touch few coordinates. Record their
+  // exact support once, in the same summation order as a dense dot product.
+  function localRow(values) {
+    const index = [];
+    for (let i = 0; i < values.length; i++) if (values[i] !== 0) index.push(i);
+    return {values, index};
+  }
+  function localDot({values, index}, v) {
+    let sum = 0;
+    for (let j = 0; j < index.length; j++) {
+      const i = index[j];
+      sum += values[i]*v[i];
+    }
+    return sum;
+  }
+  function solveLocal(l, {values, index}, rows, scale = 1) {
+    const rhs = vector(values.length);
+    for (let j = 0; j < index.length; j++) rhs[index[j]] = scale*values[index[j]];
+    return sparse.solveInPlace(l, rhs, rows);
+  }
+
   // Fixed vertices still affect the gap. They have no motion coordinates.
   function contactRow(input, {vertices, weights, normal}) {
     const {system, parts, basis}=input;
-    const row = vector(system.n);
+    const values = vector(system.n);
     for (let j = 0; j < vertices.length; j++) {
       const i = vertices[j];
       if (parts && !included(input,parts[i])) continue;
       const {index, coef} = basis[i];
       for (let t = 0; t < index.length; t++) for (let k = 0; k < 3; k++)
-        row[3*index[t]+k] += weights[j]*coef[t]*normal[k];
+        values[3*index[t]+k] += weights[j]*coef[t]*normal[k];
     }
-    const magnitude = norm(row);
+    const row = localRow(values), magnitude = Math.sqrt(localDot(row,values));
     if (!(magnitude > 1e-12)) return null;
-    for (let i = 0; i < row.length; i++) row[i] /= magnitude;
+    for (const i of row.index) values[i] /= magnitude;
     return {row, magnitude};
   }
 
@@ -543,13 +563,13 @@ const FoldSolver = (() => {
       const {row, magnitude} = mapped;
       // Retain a tenth of the available gap. If nonlinear length correction
       // closed it, account for that drift on the next trial.
-      let loss = drift ? Math.max(0,dot(row,drift)) : 0;
+      let loss = drift ? Math.max(0,localDot(row,drift)) : 0;
       // Only a freshly confirmed feature can supply an estimate. Limit it
       // to an eighth of the current approach, and to zero on separation.
       if (!drift && estimate > 0) {
         const current = previous || prediction.seed;
         let approach = 0;
-        for (let i = 0; i < row.length; i++) approach += row[i]*(beta[i]-current[i]);
+        for (const i of row.index) approach += row.values[i]*(beta[i]-current[i]);
         loss = Math.min(estimate/magnitude,Math.max(0,approach)/8);
       }
       // Keep a small reserve even when one sheet is folded back onto
@@ -561,12 +581,12 @@ const FoldSolver = (() => {
       // lost in correction. Express positive clearance in step units.
       const margin = value => value > 0 && (active.members || endpoint) ? value/fraction : value;
       const bound = margin(base + (active.members || estimate ? 1.35 : 1.1)*loss);
-      const match = contacts.find(c => dot(c.row,row) > 1-1e-8);
+      const match = contacts.find(c => localDot(c.row,row.values) > 1-1e-8);
       if (primary && (active.members || endpoint) && drift) {
         // The same length correction can close several gaps, even on
         // distant folds of one connected sheet. Update them together.
         for (const c of contacts) if (c!==match)
-          c.bound = Math.max(c.bound, margin(c.base+1.35*dot(c.row,drift)));
+          c.bound = Math.max(c.bound, margin(c.base+1.35*localDot(c.row,drift)));
       }
       if (match) {
         if (!(bound > match.bound)) return null;
@@ -576,9 +596,9 @@ const FoldSolver = (() => {
         // Only the new row of the symmetric contact matrix is missing.
         // All previous responses used the same tangent factor and seed.
         const response = prediction.responseToContact(row,active.system);
-        const gram = contacts.map(c => dot(row,c.response));
-        gram.push(dot(row,response));
-        contacts.push({row, magnitude, base, bound, response, gram, motion:dot(row,d),plane});
+        const gram = contacts.map(c => localDot(row,c.response));
+        gram.push(localDot(row,response));
+        contacts.push({row, magnitude, base, bound, response, gram, motion:localDot(row,d),plane});
         predict.count = contacts.length;
       }
       return true;
@@ -605,8 +625,8 @@ const FoldSolver = (() => {
         const mapped=contactRow(active,extra);
         if (!mapped) continue;
         let closing=0;
-        for (let k=0;k<previous.length;k++)
-          closing+=mapped.row[k]*(fraction*(beta[k]-previous[k])+drift[k]);
+        for (const k of mapped.row.index)
+          closing+=mapped.row.values[k]*(fraction*(beta[k]-previous[k])+drift[k]);
         if (closing*mapped.magnitude<=extra.room) continue;
         if (add(extra,drift,fraction,active,0,false,mapped)) previous=solve();
       }
@@ -679,7 +699,7 @@ const FoldSolver = (() => {
     // Keep only the scalar gap lost to correction, in world units.
     predict.correctionLoss = (corrected, cap) => {
       const drift = difference(previous,corrected);
-      return contacts.map(c => Math.min(cap,Math.max(0,c.magnitude*dot(c.row,drift))));
+      return contacts.map(c => Math.min(cap,Math.max(0,c.magnitude*localDot(c.row,drift))));
     };
     return predict;
   }
@@ -695,24 +715,23 @@ const FoldSolver = (() => {
           // Only d changes as cuts enter this LM solve. A shortened
           // seed can lack the reserve, so leave zero motion feasible.
           let slack=-c.base;
-          for (let i=0;i<pose.length;i++) slack+=c.row[i]*(pose[i]-beta[i]);
+          for (const i of c.row.index) slack+=c.row.values[i]*(pose[i]-beta[i]);
           bounds[j]=-Math.max(0,slack);
         }
         if (c.soft && cuts.some(v=>v.row===c.row)) continue;
-        const miss=bounds[j]-dot(c.row,d);
+        const miss=bounds[j]-localDot(c.row,d);
         if (miss>worst) {worst=miss;binding=c;bound=bounds[j];}
       }
       if (!binding || cuts.some(c=>c.row===binding.row)) break;
-      const {row}=binding, response=sparse.solve(l,row,rows);
-      for (let i=0;i<response.length;i++) response[i]=-response[i];
-      const gram=cuts.map(c=>dot(row,c.response));
-      gram.push(dot(row,response)+(binding.soft||0));
-      cuts.push({row,response,gram,bound,motion:dot(row,step),soft:binding.soft});
+      const {row}=binding, response=solveLocal(l,row,rows);
+      const gram=cuts.map(c=>localDot(row,c.response));
+      gram.push(localDot(row,response)+(binding.soft||0));
+      cuts.push({row,response,gram,bound,motion:localDot(row,step),soft:binding.soft});
       const projected=projectContacts(step,cuts.length>1 ? norm(step) : 0,cuts,cache);
       if (!projected) break;
       d=projected;
       contactWork=0;
-      for (const c of cuts) contactWork+=c.lambda*(c.soft?dot(c.row,d):c.bound);
+      for (const c of cuts) contactWork+=c.lambda*(c.soft?localDot(c.row,d):c.bound);
     }
     return {d,contactWork};
   }
@@ -739,9 +758,10 @@ const FoldSolver = (() => {
     }
     if (!(reach>0 && reach<=.15*unit)) return protect;
     if (!anchor.row) {
-      const row=anchor.row=vector(input.system.n);
+      const values=vector(input.system.n);
       for (let j=0;j<picked.index.length;j++) for (let k=0;k<3;k++)
-        row[3*picked.index[j]+k]=axis[k]*picked.coef[j]/mag;
+        values[3*picked.index[j]+k]=axis[k]*picked.coef[j]/mag;
+      anchor.row=localRow(values);
     }
     // Soft, unilateral floor for weak forward seeds. A contact row
     // stays hard. Damping retries and late iterations can give up this
@@ -1020,7 +1040,9 @@ const FoldSolver = (() => {
     }
     // The last master of each connected component has no remaining neighbours.
     const disconnected = columns.some((column, j) => j < free-1 && !column.length);
-    return {order, start, rowIndex, edgeSlots, slotStart, rowStart, rowSlot, rowEnd, size, disconnected, metric, extra, version: 0};
+    // Both triangular passes use these xyz offsets in the original ordering.
+    const offset = Int32Array.from(rowIndex, i => 3*order[i]);
+    return {offset, order, start, rowIndex, edgeSlots, slotStart, rowStart, rowSlot, rowEnd, size, disconnected, metric, extra, version: 0};
   }
 
 
@@ -1194,18 +1216,24 @@ const FoldSolver = (() => {
       return l;
     },
     solve(l, gradient, rows) {
-      const {order, start, rowIndex} = rows.factor;
       const x = vector(gradient.length);
       for (let i = 0; i < x.length; i++) x[i] = -gradient[i];
+      return sparse.solveInPlace(l, x, rows);
+    },
+    solveInPlace(l, x, rows) {
+      const {order, start, offset} = rows.factor;
       const columns=rows.columns, count=columns ? columns.length : order.length;
       for (let col=0; col<count; col++) {
         const j=columns ? columns[col] : col;
         const k = 3*order[j], a = 9*start[j];
+        // Earlier columns have already contributed. Only an exactly zero
+        // block can be skipped here. The transpose pass still visits it.
+        if (x[k]===0 && x[k+1]===0 && x[k+2]===0) continue;
         const u = x[k] /= l[a];
         const v = x[k+1] = (x[k+1]-l[a+3]*u)/l[a+4];
         const w = x[k+2] = (x[k+2]-l[a+6]*u-l[a+7]*v)/l[a+8];
         for (let p = start[j]+1; p < start[j+1]; p++) {
-          const b = 3*order[rowIndex[p]], t = 9*p;
+          const b = offset[p], t = 9*p;
           x[b]   = x[b]   - l[t]*u   - l[t+1]*v - l[t+2]*w;
           x[b+1] = x[b+1] - l[t+3]*u - l[t+4]*v - l[t+5]*w;
           x[b+2] = x[b+2] - l[t+6]*u - l[t+7]*v - l[t+8]*w;
@@ -1217,7 +1245,7 @@ const FoldSolver = (() => {
         const k = 3*order[j], a = 9*start[j];
         let u = x[k], v = x[k+1], w = x[k+2];
         for (let p = start[j]+1; p < start[j+1]; p++) {
-          const b = 3*order[rowIndex[p]], t = 9*p;
+          const b = offset[p], t = 9*p;
           u = u - l[t]*x[b]   - l[t+3]*x[b+1] - l[t+6]*x[b+2];
           v = v - l[t+1]*x[b] - l[t+4]*x[b+1] - l[t+7]*x[b+2];
           w = w - l[t+2]*x[b] - l[t+5]*x[b+1] - l[t+8]*x[b+2];

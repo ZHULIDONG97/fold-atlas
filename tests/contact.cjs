@@ -32,6 +32,7 @@ test("every built-in starts separated and has an affine vertex trajectory",()=>{
   for (const [name,source] of Object.entries(models)) {
     const m=S.toMasters(source), beta=m.initialBeta;
     const from=S.coordinates(m,beta), guard=new FoldContact(m,from);
+    assert.equal(!!guard.sweepCache,name==="checker" || name==="cloth",name);
     assert.equal(finish(guard.limit(from,from)).fraction,1,name);
     const delta=Float64Array.from(beta,(_,i)=>.002*Math.sin(i+1));
     const step=t=>S.coordinates(m,Float64Array.from(beta,(v,i)=>v+t*delta[i]));
@@ -165,15 +166,20 @@ test("concave panels, collinear boundary points and junctions retain the folded 
   }
 });
 
-test("gathering more contacts preserves the first hit through repeated refits",()=>{
+function layeredChips(count) {
   const vertices=[], faces=[], edges=[];
-  for(let j=0;j<8;j++) {
+  for(let j=0;j<count;j++) {
     const a=vertices.length+1;
     vertices.push(...shift(chip,.02*j,0,.025*j));
     faces.push([a,a+1,a+2,a+3]);
     edges.push([a,a+1],[a+1,a+2],[a+2,a+3],[a+3,a]);
   }
-  const m={vertices,faces,edges}, regular=new FoldContact(m,vertices), grouped=new FoldContact(m,vertices);
+  return {vertices,faces,edges};
+}
+
+test("gathering more contacts preserves the first hit through repeated refits",()=>{
+  const m=layeredChips(8), {vertices}=m;
+  const regular=new FoldContact(m,vertices), grouped=new FoldContact(m,vertices);
   // Exercise a growing candidate list and force the reference through
   // the narrow phase even on pairs the clearance bound could exclude.
   assert.ok(grouped.used>64*5);
@@ -190,6 +196,28 @@ test("gathering more contacts preserves the first hit through repeated refits",(
   }
   assert.ok(collisions>0 && extra);
   assert.equal(finish(grouped.limit(vertices,shift(vertices,.01,.01,0),false,true,64)).fraction,1);
+});
+
+test("sweep deduplication preserves impacts and hints across refits and reversals",()=>{
+  const m=layeredChips(16), p=m.vertices;
+  const reference=new FoldContact(m,p), guard=new FoldContact(m,p);
+  reference.sweepCache=null;
+  const cache=guard.sweepCache, has=cache.has;
+  let reused=0, hints=0;
+  cache.has=function(...args) {
+    const found=has.apply(this,args);
+    if (found) reused++;
+    return found;
+  };
+  for (let k=0;k<12;k++) {
+    const to=k%3===0 ? shift(p,.14,.03,0) : p.map(([x,y,z],i)=>[
+      x+((i>>2)===3 ? .15*Math.sin(k) : 0),y,z+((i>>2)%2===0 ? .03+.002*Math.cos(k+i/4) : 0)]);
+    const anyHit=k%4===2;
+    const result=finish(guard.limit(p,to,anyHit,true,64));
+    assert.deepEqual(result,finish(reference.limit(p,to,anyHit,true,64)));
+    if (result.more?.length) hints++;
+  }
+  assert.ok(reused>0 && hints>0);
 });
 
 test("cancelling a partial refit cannot leave gaps in the next swept bounds",()=>{
@@ -245,6 +273,26 @@ function contactStudio() {
   app.toggle.click();
   return app;
 }
+
+test("drawings select sweep deduplication by vertex count on activation and contact toggle",()=>{
+  const app=contactStudio(), outline=[[0,0],[9,0],[9,5],[0,5]], creases=[];
+  for (let i=1;i<9;i++) creases.push([[i,0],[i,5]]);
+  for (let j=1;j<5;j++) creases.push([[0,j],[9,j]]);
+  const small=C.build({outline,creases});
+  const large=C.build({outline,creases:[...creases,[[0,0],[1,.5]]]});
+  assert.equal(small.vertices.length,60);
+  assert.equal(large.vertices.length,61);
+  assert.equal(small.free,large.free);
+  for (const m of [small,large,small]) {
+    app.activateModel(m);
+    assert.equal(!!app.guard().sweepCache,m===large);
+    app.toggle.click();
+    assert.equal(app.guard(),null);
+    app.toggle.click();
+    assert.equal(!!app.guard().sweepCache,m===large);
+  }
+});
+
 function foldedTray(m) {
   const initialBeta=m.initialBeta.slice();
   m.masterVertex.forEach((v,i)=>{

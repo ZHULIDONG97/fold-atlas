@@ -380,6 +380,31 @@ const FoldContact = (() => {
   // Resolve the impact to about one millionth of a step so nearby
   // contacts can exchange priority without returning a spurious zero.
   const impactDepth=20, scanBudget=2048;
+  // Rebuilding the tree can rediscover pairs already checked on this sweep.
+  // The hash selects a slot only. Verify the full ordered feature tuple, so
+  // collisions just cost a retest and never hide an impact.
+  class SweepCache {
+    constructor() {
+      this.records=new Uint32Array(4096*6);
+      this.serial=0;
+    }
+    reset() {
+      if (++this.serial>0xffffffff) { this.records.fill(0); this.serial=1; }
+    }
+    slot(a,b,c,d) {
+      return 6*(Math.imul(((a*31+b)*31+c)*31+d,0x9e3779b1)>>>20);
+    }
+    has(ee,a,b,c,d) {
+      const r=this.records, i=this.slot(a,b,c,d);
+      return r[i]===this.serial && r[i+1]===ee && r[i+2]===a &&
+        r[i+3]===b && r[i+4]===c && r[i+5]===d;
+    }
+    add(ee,a,b,c,d) {
+      const r=this.records, i=this.slot(a,b,c,d);
+      r[i]=this.serial; r[i+1]=ee; r[i+2]=a; r[i+3]=b; r[i+4]=c; r[i+5]=d;
+    }
+  }
+
   return class FoldContact {
     constructor(model,points,reference=points) {
       const n=3*points.length, p=this.center=floats(n);
@@ -409,6 +434,8 @@ const FoldContact = (() => {
       this.sweep=floats(n);
       this.pairs=ints(5*64); this.used=0;
       this.clearance=floats(64);
+      // Count geometric vertices, including fixed ones, for any model source.
+      this.sweepCache=points.length>60 ? new SweepCache() : null;
       this.travel=floats(n);
       this.lastHit=null;
       const lengths=model.edges.map(([a,b])=>Math.sqrt(distance2(p,3*a-3,3*b-3))).sort((a,b)=>a-b);
@@ -554,8 +581,8 @@ const FoldContact = (() => {
     get crowded() { return this.used>10*this.start.length; }
     get longScan() { return this.used>5*scanBudget; }
 
-    *scan(begin,fraction,anyHit,extras) {
-      const {start,velocity,normal}=this;
+    *scan(begin,fraction,anyHit,extras,refit=false) {
+      const {start,velocity,normal,sweepCache}=this;
       let budget=scanBudget;
       const {pairs,clearance,travel,center}=this;
       // Norm is convex along a segment. The larger endpoint travel bounds
@@ -571,6 +598,7 @@ const FoldContact = (() => {
       for (let i=begin; i<this.used; i+=5) {
         const ee=pairs[i], a=pairs[i+1], b=pairs[i+2], c=pairs[i+3], d=pairs[i+4];
         if (--budget<=0) { budget=scanBudget; yield 0; }
+        if (refit && sweepCache?.has(ee,a,b,c,d)) continue;
         if (dense) {
           const movement=ee ? Math.max(travel[a],travel[b])+Math.max(travel[c],travel[d])
             : travel[a]+Math.max(travel[b],travel[c],travel[d]);
@@ -586,10 +614,10 @@ const FoldContact = (() => {
         }
         this.remaining=512;
         const hit=firstHit(this,ee,a,b,c,d,0,fraction,impactDepth);
+        let time=hit;
         if (extras && extras.hits.length<extras.max) {
           // Hints after an earlier hit must never change the first-hit
           // interval. Only probe an additional interval if the prefix was clear.
-          let time=hit;
           const until=Math.min(1,2*fraction);
           if (hit===1 && fraction<1) {
             budget-=2*(512-this.remaining);
@@ -598,6 +626,9 @@ const FoldContact = (() => {
           }
           if (time<1) extras.hits.push({fraction:time,feature:[ee,a,b,c,d]});
         }
+        // Within one limit() call the interval can only shrink and the hint
+        // list can only grow. Never skip an impact or an additional hint.
+        if (!refit && time===1) sweepCache?.add(ee,a,b,c,d);
         if (hit<fraction) {
           fraction=hit;
           this.lastHit=[ee,a,b,c,d];
@@ -734,11 +765,12 @@ const FoldContact = (() => {
       // before that hit needs new swept bounds. Always search that prefix
       // for earlier contacts, including those across independent partitions.
       const extras=batch>0 && !anyHit ? {max:batch,hits:[]} : null;
+      this.sweepCache?.reset();
       if (this.ready && this.used) fraction=yield* this.scan(0,fraction,anyHit,extras);
       if (anyHit && fraction<1) return this.impact(fraction);
       if (fraction>0 && this.refresh(fraction)) {
         const begin=yield* this.rebuild();
-        fraction=yield* this.scan(begin,fraction,anyHit,extras);
+        if (begin<this.used) fraction=yield* this.scan(begin,fraction,anyHit,extras,true);
       }
       if (fraction===1) return {fraction,contact:false};
       const first=this.impact(fraction);
