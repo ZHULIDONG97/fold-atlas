@@ -437,6 +437,7 @@ const FoldContact = (() => {
       // Count geometric vertices, including fixed ones, for any model source.
       this.sweepCache=points.length>60 ? new SweepCache() : null;
       this.travel=floats(n);
+      this.cacheKey=Symbol();
       this.lastHit=null;
       const lengths=model.edges.map(([a,b])=>Math.sqrt(distance2(p,3*a-3,3*b-3))).sort((a,b)=>a-b);
       const scale=lengths[lengths.length>>1];
@@ -518,14 +519,46 @@ const FoldContact = (() => {
       this.used+=5;
     }
 
+    // The cached pairs and their order affect contact prediction in a tight
+    // fold. Save them once per edit, never the trees or solver workspaces.
+    checkpoint() {
+      const bytes=this.center.byteLength+this.radius.byteLength+this.sweep.byteLength+
+        (this.used/5)*(5*Int32Array.BYTES_PER_ELEMENT+Float64Array.BYTES_PER_ELEMENT);
+      // Larger or interrupted caches can always be reconstructed from the pose.
+      if(!this.ready || bytes>64*1024) return null;
+      return {key:this.cacheKey,center:this.center.slice(),radius:this.radius.slice(),sweep:this.sweep.slice(),
+        pairs:this.pairs.slice(0,this.used),clearance:this.clearance.slice(0,this.used/5),lastHit:this.lastHit};
+    }
+
+    restore(saved) {
+      // A contact toggle or a reset creates a new detector and reference frame.
+      if(saved?.key!==this.cacheKey) return false;
+      this.center.set(saved.center);
+      this.radius.set(saved.radius);
+      this.sweep.set(saved.sweep);
+      this.pairs.set(saved.pairs);
+      this.clearance.set(saved.clearance);
+      this.used=saved.pairs.length;
+      this.lastHit=saved.lastHit;
+      this.dirty.fill(1);
+      this.refitTrees();
+      this.ready=true;
+      return true;
+    }
+
+    refitTrees() {
+      const {vertices,edges,triangles,dirty,center,radius,sweep}=this;
+      vertices.update(center,radius,dirty,sweep);
+      edges.update(center,radius,dirty,sweep);
+      triangles.update(center,radius,dirty,sweep);
+    }
+
     *rebuild() {
       // Cancellation can discard this generator at any yield. Never reuse a
       // partially rebuilt list; the next check then marks every leaf dirty.
       this.ready=false;
-      const {vertices,edges,triangles,dirty,center,radius,pairs}=this;
-      vertices.update(center,radius,dirty,this.sweep);
-      edges.update(center,radius,dirty,this.sweep);
-      triangles.update(center,radius,dirty,this.sweep);
+      const {vertices,edges,triangles,dirty,pairs}=this;
+      this.refitTrees();
       let w=0;
       for (let i=0; i<this.used; i+=5) {
         if (i && i%81920===0) yield 0;
@@ -686,7 +719,8 @@ const FoldContact = (() => {
       const reached=part=>part===group.other || group.members?.includes(part);
       let next=null;
       for (const {left,right,feature} of near) {
-        if (left===group.driver || right===group.driver || reached(left)===reached(right)) continue;
+        if (left===group.driver || right===group.driver || group.drivers?.includes(left) ||
+            group.drivers?.includes(right) || reached(left)===reached(right)) continue;
         const hit=this.probe(from,to,feature);
         if (hit?.plane && (!next || hit.fraction<next.fraction)) next=hit;
       }

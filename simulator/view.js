@@ -261,39 +261,44 @@ function visibleNodes(view,projected,faces) {
 class FoldView {
   constructor(canvas) {
     this.canvas=canvas;
-    this.guide=document.getElementById("drag-guide");
-    this.guideLine=document.getElementById("drag-line");
-    this.guideTip=document.getElementById("drag-tip");
+    this.guides=["","-2"].map(suffix=>({
+      layer:document.getElementById("drag-guide"+suffix),
+      line:document.getElementById("drag-line"+suffix),
+      tip:document.getElementById("drag-tip"+suffix)
+    }));
     this.reset();
     new ResizeObserver(()=>this.draw()).observe(canvas);
   }
   reset() {
     [this.yaw,this.pitch]=this.model?.initialView || [.56,.78];
     this.zoom=this.model?.initialZoom || 1;
-    this.selected=null;this.hovered=null;this.target=null;
+    this.selected=null;this.secondary=null;this.hovered=null;this.target=null;
     this.clearGuide();
     this.draw();
   }
   // The cursor follows raw pointer events even when a correction stalls or is rejected.
-  moveGuide(node,x,y) {
-    this.dragPointer={node,x,y};
-    this.drawGuide();
+  moveGuide(node,x,y,slot=0) {
+    const guide=this.guides[slot];
+    guide.pointer={node,x,y};
+    this.drawGuide(guide);
   }
   clearGuide() {
-    this.dragPointer=null;
-    this.guide.style.visibility="hidden";
+    for (const guide of this.guides) {
+      guide.pointer=null;
+      guide.layer.style.visibility="hidden";
+    }
   }
-  drawGuide() {
-    const {node,x,y}=this.dragPointer;
+  drawGuide({layer,line,tip,pointer}) {
+    const {node,x,y}=pointer;
     const [px,py]=this.projected[node-1];
     if (Math.hypot(x-px,y-py)<=5) {
-      this.guide.style.visibility="hidden";
+      layer.style.visibility="hidden";
       return;
     }
-    this.guideLine.setAttribute("x1",px);this.guideLine.setAttribute("y1",py);
-    this.guideLine.setAttribute("x2",x);this.guideLine.setAttribute("y2",y);
-    this.guideTip.setAttribute("cx",x);this.guideTip.setAttribute("cy",y);
-    this.guide.style.visibility="visible";
+    line.setAttribute("x1",px);line.setAttribute("y1",py);
+    line.setAttribute("x2",x);line.setAttribute("y2",y);
+    tip.setAttribute("cx",x);tip.setAttribute("cy",y);
+    layer.style.visibility="visible";
   }
   pick(x,y,touch=false) {
     let nearest=null, distance=touch?21:13, depth=-Infinity;
@@ -327,7 +332,7 @@ class FoldView {
     const {ctx,w,h} = sizeCanvas(this.canvas);
     const model = this.model, points = this.points;
     const support = FoldSolver.supportNodes(model);
-    const center = [0,1,2].map(axis=>support.reduce((sum,id)=>sum+model.vertices[id-1][axis],0)/support.length);
+    const center = model.viewCenter || [0,1,2].map(axis=>support.reduce((sum,id)=>sum+model.vertices[id-1][axis],0)/support.length);
     const radius = Math.max(...model.vertices.map(p => Math.hypot(...p.map((v,k) => v-center[k]))));
     const scale = this.zoom * Math.min(w*.43,h*.43)/radius;
     this.scale=scale;
@@ -383,15 +388,16 @@ class FoldView {
     }
     // Dense stacks have several visible tips within one marker width.
     // Paint the indicated tip last, without changing the hit test.
-    const top=model.stackTip && (this.selected || this.hovered || model.stackTip);
+    const top=this.secondary ? this.selected : model.stackTip && (this.selected || this.hovered || model.stackTip);
     const drawNode=([x,y],i)=>{
       if (!this.visible[i]) return;
-      const id=i+1, active=id===this.selected || id===this.hovered || id===top;
+      const id=i+1, second=id===this.secondary, active=second || id===this.selected || id===this.hovered || id===top;
       if (support.includes(id)) {
         circle(x,y,5,"#fbf3db","#856c42");
         ctx.fillStyle="#856c42";ctx.fillRect(x-1.5,y-1.5,3,3);
       } else {
         if (large && !active) {ctx.fillStyle="rgba(246,248,235,.85)";ctx.fillRect(x-1.3,y-1.3,2.6,2.6);}
+        else if (second) circle(x,y,6,"#79ccbd","#1d625c");
         else circle(x,y,active?6:3.6,active?"#f2a778":"#f6f8eb",active?"#98512e":"#4c705d");
       }
       if (active) {
@@ -400,9 +406,10 @@ class FoldView {
         ctx.strokeText(label,x+10,y-7);ctx.fillStyle="#395a46";ctx.fillText(label,x+10,y-7);
       }
     };
-    for (let i=0;i<projected.length;i++) if (i+1!==top) drawNode(projected[i],i);
+    for (let i=0;i<projected.length;i++) if (i+1!==top && i+1!==this.secondary) drawNode(projected[i],i);
     if (top) drawNode(projected[top-1],top-1);
-    if (this.dragPointer) this.drawGuide();
+    if (this.secondary) drawNode(projected[this.secondary-1],this.secondary-1);
+    for (const guide of this.guides) if (guide.pointer) this.drawGuide(guide);
     // A compact triad uses the exact camera rotation of the mesh.
     const ox=38, oy=h-53, axes=[[1,0,0],[0,1,0],[0,0,1]];
     ctx.font="10px Consolas,monospace";ctx.lineWidth=1.2;

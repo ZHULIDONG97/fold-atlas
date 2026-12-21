@@ -32,9 +32,30 @@ test("default and solver selection for the built-in models", () => {
     assert.equal(rows.sparse, true, name);
     assert.equal(rows.exact, small, name);
     assert.equal(rows.muFloor, small ? 0.05 : 0, name);
-    // The stack is built directly from its crease pattern, without a modal basis.
-    assert.equal(rows.modal, small && name!=="stack", name);
+    // The crane and stack use the master-node builder directly.
+    assert.equal(rows.modal, small && name!=="stack" && name!=="crane", name);
   }
+});
+
+test("the paper crane preserves the source numbering, supports and crease assignments", () => {
+  assert.match(html, /<option value="crane" data-en="Paper crane">纸鹤<\/option>/);
+  const m = models.crane;
+  assert.equal(m.vertices.length, 22);
+  assert.equal(m.faces.filter(f=>f.length===3).length, 24);
+  assert.equal(m.faces.filter(f=>f.length===4).length, 4);
+  assert.equal(m.faces.length, 28);
+  assert.deepEqual([...S.supportNodes(m)].sort((a,b)=>a-b), [17,18,19]);
+  assert.deepEqual([...m.vertices[18]], [0,0,0]);
+  assert.deepEqual([...m.vertices[20]], [10-3.6/Math.SQRT2,10-3.6/Math.SQRT2,0]);
+  assert.equal(m.edges.length, 49);
+  assert.equal(m.assignments.join(""), "MMMVMMMVMMVMMVMMMMVMMMMVMVVVMVVVMVVVMVVBBBBBBBBBB");
+  assert.deepEqual(Array.from(m.edges.slice(39), ([i])=>i), [1,2,3,4,9,5,10,6,7,8]);
+  // Rebuild from strokes to check that the indexed import missed no intersections.
+  const at = id=>m.vertices[id-1].slice(0,2);
+  const mesh = C.graph({outline:m.edges.slice(39).map(([i])=>at(i)),
+    creases:m.edges.slice(0,39).map(pair=>pair.map(at))});
+  assert.equal(mesh.points.length, m.vertices.length);
+  assert.equal(mesh.edges.length, m.edges.length);
 });
 
 function finish(steps) {
@@ -129,6 +150,49 @@ test("a drawn hinge uses the current length Jacobian, without Newton curvature i
     assert.ok(Math.hypot(...residual) < 1e-12);
     assert.ok(d[2] > 0.02);
   }
+});
+
+test("two grips solve a coupled four-coordinate target in a single tangent factorization",()=>{
+  const m=C.build(grid(5,()=>true,5)), rows=S.constraints(m,null);
+  const ids=[...m.dof].flatMap((d,i)=>d<0 ? [] : [i+1]);
+  const a=ids[0], b=ids.find(i=>m.edges.some(e=>e.includes(i) && e.includes(a) && i!==a));
+  assert.ok(b);
+  const beta=Float64Array.from(m.initialBeta,(_,i)=>.04*Math.sin(1+i));
+  const input=S.dragInput(m,rows,a,b), delta=[.021,0,.034,-.013,0,-.019];
+  const version=rows.factor.version;
+  const {beta:seed}=finish(S.correctDrag(input,beta,delta,1,()=>true,null,xz));
+  assert.equal(rows.factor.version,version+1);
+  // Independently assemble the full normal equations for the two screen targets.
+  const d=seed.map((v,i)=>v-beta[i]), tau=1e-6*input.system.vertexScale;
+  const residual=d.map(v=>tau*v), points=S.coordinates(m,beta);
+  for(const [i,j] of m.edges) {
+    const edge=points[i-1].map((v,k)=>2*(v-points[j-1][k]));
+    const u=3*m.dof[i-1], v=3*m.dof[j-1];
+    const jd=edge.reduce((s,x,k)=>s+x*((d[u+k]??0)-(d[v+k]??0)),0);
+    for(let k=0;k<3;k++) {
+      if(u>=0) residual[u+k]+=edge[k]*jd;
+      if(v>=0) residual[v+k]-=edge[k]*jd;
+    }
+  }
+  for(const [id,offset] of [[a,0],[b,3]]) for(const axis of [0,2]) {
+    const k=3*m.dof[id-1]+axis;
+    residual[k]+=tau*(d[k]-delta[offset+axis])/.125;
+  }
+  assert.ok(Math.hypot(...residual)<1e-11);
+});
+
+test("opposing grips on a single rigid flap share a best fit, independent of pick order",()=>{
+  const m=S.toMasters(models.tray), rows=S.constraints(m,null);
+  const run=(a,b,da,db)=>{
+    const input=S.dragInput(m,rows,a,b);
+    const result=finish(S.correctDrag(input,m.initialBeta,[0,0,da,0,0,db],1,()=>true,null,xz));
+    return result.beta.map((v,i)=>v-m.initialBeta[i]);
+  };
+  const movement=run(5,6,.025,-.025);
+  assert.ok(Math.hypot(...movement)<1e-9);
+  const forward=run(5,6,.025,.01), reverse=run(6,5,.01,.025);
+  assert.ok(Math.hypot(...forward)>1e-3);
+  assert.ok(Math.hypot(...forward.map((x,i)=>x-reverse[i]))<1e-9);
 });
 
 test("a projected tray drag uses the motion of both corners and the original exact correction", () => {

@@ -4,20 +4,26 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f3f5eb">
   <title>Rigid Origami Simulator · Fold Atlas</title>
-  <link rel="stylesheet" href="studio.css?v=09873e10b6">
-  <script defer src="models.js"></script><script defer src="cloth.js?v=633b8ba989"></script><script defer src="solver.js?v=62e6cc3886"></script>
-  <script defer src="contact.js?v=b363fef223"></script>
-  <script defer src="view.js?v=739548ff69"></script><script defer src="pattern.js"></script>
-  <script defer src="examples.js?v=c39ab14772"></script><script defer src="editor.js?v=2929a5e356"></script><script defer src="studio.js?v=20a748cfac"></script>
+  <link rel="stylesheet" href="studio.css?v=c445498c51">
+  <script defer src="models.js"></script><script defer src="cloth.js?v=633b8ba989"></script><script defer src="solver.js?v=37b3936898"></script>
+  <script defer src="contact.js?v=1107aa3864"></script>
+  <script defer src="view.js?v=5059555988"></script><script defer src="pattern.js?v=2e7da7ffe1"></script>
+  <script defer src="examples.js?v=8c5921249a"></script><script defer src="editor.js?v=2929a5e356"></script><script defer src="studio.js?v=e77f8ae93e"></script>
 </head>
 <body>
 <main class="viewport" aria-label="实时折纸">
-  <canvas id="mesh" tabindex="0" aria-label="三维折纸。拖动圆点改变构型，拖动空白旋转，双指或滚轮缩放。键盘可用 Tab 进入视图，方括号选择节点，方向键移动节点，Esc 取消选择。"></canvas>
+  <canvas id="mesh" tabindex="0" aria-label="三维折纸。拖动圆点改变构型，拖动空白旋转，双指各按一个不同的白点可同时折叠，其他双指手势或滚轮缩放。键盘可用 Tab 进入视图，方括号选择节点，方向键移动节点，Esc 取消选择。"></canvas>
   <svg id="drag-guide" aria-hidden="true" focusable="false">
     <defs><line id="drag-line" stroke-dasharray="3 5"/></defs>
     <use href="#drag-line" stroke="#fffaea" stroke-width="3" stroke-opacity=".86"/>
     <use href="#drag-line" stroke="#914e2e" stroke-width="1.4"/>
     <circle id="drag-tip" r="3"/>
+  </svg>
+  <svg id="drag-guide-2" aria-hidden="true" focusable="false">
+    <defs><line id="drag-line-2" stroke-dasharray="3 5"/></defs>
+    <use href="#drag-line-2" stroke="#fffaea" stroke-width="3" stroke-opacity=".86"/>
+    <use href="#drag-line-2" stroke="#185b52" stroke-width="1.4"/>
+    <circle id="drag-tip-2" r="3"/>
   </svg>
   <header class="topbar">
     <div class="studio-identity">
@@ -31,12 +37,16 @@
         <option value="yoshimura" data-en="Open Yoshimura strip">Yoshimura 开口折板</option><option value="eggbox" data-en="Eggbox">蛋盒折纸</option>
         <option value="accordion" data-en="Accordion strip">手风琴折带</option><option value="tray" data-en="Four-flap tray">四翼折盘</option>
         <option value="vertex8" data-en="Eight-crease vertex">八折线单顶点</option><option value="twinvertex" data-en="Coupled six-crease vertices">双六折线顶点</option>
+        <option value="crane" data-en="Paper crane">纸鹤</option>
         <option value="cloth" data-en="Pleated cloth (large)">大规模褶皱布料</option>
         <option value="checker" data-en="Squares and triangles 12×12" selected>方格三角混合 12×12</option>
         <option value="stack" data-en="Multi-panel push · 8 layers">多面板顶推 · 八层</option>
         <option value="custom" data-en="Draw your own…">自绘折纸…</option>
       </select>
       <button id="language" type="button" lang="en" aria-label="Switch to English" title="Switch to English">English</button>
+      <button id="undo" type="button" disabled aria-label="撤销上一步折叠" title="撤销上一步折叠 (Ctrl+Z / ⌘Z)" aria-keyshortcuts="Control+Z Meta+Z">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 4-5 5 5 5M4 9h10.5a5.5 5.5 0 0 1 0 11H10"/></svg>
+      </button>
       <button id="reset" type="button" aria-label="还原构型与视角" title="还原构型与视角">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 9.5A8 8 0 1 1 4.8 16M4 4v6h6"/></svg>
       </button>

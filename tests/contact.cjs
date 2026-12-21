@@ -245,6 +245,7 @@ function studio(storage,clockStep=15,hash="") {
     const listeners={}, attrs={}, label={};
     return {
       addEventListener(type,f) { (listeners[type]??=[]).push(f); },
+      keydown(e) { for(const f of listeners.keydown||[]) { f(e);if(e.stopped) break; } },
       change(value) { this.value=value; for (const f of listeners.change||[]) f(); },
       click() { for (const f of listeners.click||[]) f(); },
       pointer(type,x,y,pointerId=1,pointerType="mouse") {
@@ -259,13 +260,21 @@ function studio(storage,clockStep=15,hash="") {
   }
   const doc={getElementById:id=>nodes[id]??=element(),querySelector:element,createElement:element,documentElement:{}};
   Object.assign(doc.getElementById("model"),{options:[],value:"tray"});
+  const win=element();
   let seq=0, time=0;
   const app=new Function("document","window","ResizeObserver","requestAnimationFrame",
     "cancelAnimationFrame","matchMedia","location","performance","localStorage",files.map(read).join("\n")+
     "\nreturn {camera,activateModel,correctToward,canvas,editor,solver:FoldSolver,guard:()=>contact,hint:()=>hintKind}")(
-      doc,element(),class {observe(){}},f=>{frames.set(++seq,f);return seq;},i=>frames.delete(i),
+      doc,win,class {observe(){}},f=>{frames.set(++seq,f);return seq;},i=>frames.delete(i),
       ()=>({matches:false}),{hash},{now:()=>time+=clockStep},storage);
   return {...app,frames,nodes,toggle:nodes["contact-toggle"],
+    key(key,options={}) {
+      const e={key,target:app.canvas,...options,preventDefault(){this.defaultPrevented=true;},
+        stopImmediatePropagation(){this.stopped=true;}};
+      if(e.target===app.canvas) app.canvas.keydown(e);
+      if(!e.stopped) win.keydown(e);
+      return !!e.defaultPrevented;
+    },
     tick(){const list=[...frames.values()]; frames.clear(); list.forEach(f=>f());}};
 }
 function contactStudio() {
@@ -673,9 +682,9 @@ test("cancel a drag while CCD is pending, then safely resume from the last displ
   assert.ok(camera.points[4][1]<-1 && camera.points[4][1]>before[4][1]);
 });
 
-function checkGuide({nodes,camera},index,x,y) {
-  const line=nodes["drag-line"], tip=nodes["drag-tip"];
-  assert.equal(nodes["drag-guide"].style.visibility,"visible");
+function checkGuide({nodes,camera},index,x,y,suffix="") {
+  const line=nodes["drag-line"+suffix], tip=nodes["drag-tip"+suffix];
+  assert.equal(nodes["drag-guide"+suffix].style.visibility,"visible");
   const coords=(el,...attrs)=>attrs.map(k=>Number(el.getAttribute(k)));
   assert.deepEqual(coords(line,"x1","y1"),camera.projected[index].slice(0,2));
   assert.deepEqual(coords(line,"x2","y2"),[x,y]);
@@ -1790,6 +1799,449 @@ for (const [fixture,id,k,minAdvance] of [
   const [a,b]=camera.projected[id-1];
   assert.ok((a-u)*dx+(b-v)*dy<0,"reverse drag should release");
   canvas.pointer("pointerup",u-15*dx,v-15*dy);
+});
+
+test("the paper crane opens flat, folds at P5 with and without contact, and resets",()=>{
+  const app=studio(undefined,.001,"#crane"), {camera,canvas,nodes}=app;
+  assert.equal(nodes.model.value,"crane");
+  const m=camera.model, initial=camera.points;
+  assert.deepEqual(initial,m.vertices);
+  assert.ok(camera.visible.every(Boolean));
+  for(const enabled of [false,true]) {
+    if(enabled) app.toggle.click();
+    assert.equal(!!app.guard(),enabled);
+    const [x,y]=camera.projected[4];
+    canvas.pointer("pointerdown",x,y);
+    assert.equal(camera.selected,5);
+    canvas.pointer("pointermove",x,y-25);
+    for(let i=0;i<100 && app.frames.size;i++) {
+      const previous=camera.points;
+      app.tick();
+      assert.ok(S.edgeError(m,camera.points)<=1e-4);
+      if(enabled) assert.equal(finish(app.guard().limit(previous,camera.points)).fraction,1);
+    }
+    assert.equal(app.frames.size,0);
+    assert.ok(camera.projected[4][1]<y-10 && camera.points[4][2]>0);
+    for(const id of S.supportNodes(m)) assert.deepEqual(camera.points[id-1],initial[id-1]);
+    canvas.pointer("pointerup",x,y-25);
+    nodes.reset.click();
+    assert.deepEqual(camera.points,initial);
+  }
+  nodes.model.change("checker");
+  nodes.model.change("crane");
+  assert.deepEqual(camera.points,initial);
+});
+
+test("undo steps back one gesture at a time, including a reset, without changing the view",()=>{
+  const app=studio(undefined,.001,"#crane"), {canvas,camera,nodes}=app;
+  const {undo,reset}=nodes, start=camera.points;
+  assert.ok(undo.disabled && !undo.hidden);
+  assert.match(undo.getAttribute("aria-label"),/撤销/);
+  const drag=dy=>{
+    const [x,y]=camera.projected[4];
+    canvas.pointer("pointerdown",x,y);
+    for(let i=1;i<=4;i++) {
+      canvas.pointer("pointermove",x,y+dy*i);
+      app.tick();
+    }
+    canvas.pointer("pointerup",x,y+dy*4);
+    for(let i=0;i<100 && app.frames.size;i++) app.tick();
+    assert.equal(app.frames.size,0);
+    return camera.points;
+  };
+  drag(0);
+  assert.ok(undo.disabled);
+  const first=drag(-4), second=drag(-5);
+  assert.notDeepEqual(first,start);
+  assert.notDeepEqual(second,first);
+  reset.click();reset.click();
+  assert.deepEqual(camera.points,start);
+  canvas.pointer("pointerdown",40,240);
+  canvas.pointer("pointermove",75,245);
+  canvas.pointer("pointerup",75,245);
+  app.key("+");
+  const view=()=>[camera.yaw,camera.pitch,camera.zoom], current=view();
+  nodes.language.click();
+  assert.match(undo.title,/Undo.*Ctrl\+Z/);
+  undo.click();
+  assert.deepEqual(camera.points,second);
+  assert.equal(app.key("z",{ctrlKey:true,shiftKey:true}),false);
+  assert.equal(app.key("z",{ctrlKey:true,target:{tagName:"INPUT"}}),false);
+  assert.ok(app.key("z",{ctrlKey:true}));
+  assert.deepEqual(camera.points,first);
+  assert.ok(app.key("Z",{metaKey:true,target:undo}));
+  assert.deepEqual(camera.points,start);
+  assert.deepEqual(view(),current);
+  assert.ok(undo.disabled);
+});
+
+test("holding a direction key counts once, and drawing history stays independent",()=>{
+  const app=studio(), {camera,nodes,editor}=app, {undo}=nodes;
+  const move=()=>{app.key("]");app.key("ArrowUp");app.key("ArrowUp",{repeat:true});};
+  const initial=camera.points;
+  move();
+  assert.notDeepEqual(camera.points,initial);
+  undo.click();
+  assert.deepEqual(camera.points,initial);
+  assert.ok(undo.disabled);
+  move();
+  nodes.model.change("checker");
+  assert.ok(undo.disabled);
+  nodes["edit-pattern"].click();
+  assert.ok(undo.hidden);
+  editor.action("square");
+  const square=editor.draft;
+  editor.change(flapPattern());
+  app.key("z",{ctrlKey:true});
+  assert.equal(editor.draft,square);
+  editor.change(flapPattern());
+  editor.action("build");
+  assert.ok(!undo.hidden && undo.disabled);
+  const flat=camera.points;
+  move();
+  assert.notDeepEqual(camera.points,flat);
+  undo.click();
+  assert.deepEqual(camera.points,flat);
+  assert.ok(undo.disabled);
+});
+
+test("undo cancels a pending check and never publishes its stale result",()=>{
+  const app=contactStudio(), {canvas,camera,nodes}=app;
+  const start=camera.points;
+  const [x,y]=camera.projected[4];
+  app.correctToward(5,[x,y-12]);
+  const first=camera.points, [u,v]=camera.projected[4];
+  assert.notDeepEqual(first,start);
+  app.guard().limit=function*(){yield 0;return {fraction:1,contact:false};};
+  canvas.pointer("pointerdown",u,v);
+  canvas.pointer("pointerup",u,v-16);
+  assert.ok(app.frames.size);
+  app.key("z",{ctrlKey:true});
+  app.tick();
+  assert.equal(camera.points,first);
+  assert.equal(app.frames.size,0);
+  assert.equal(camera.target,null);
+  nodes.undo.click();
+  assert.deepEqual(camera.points,start);
+  assert.ok(nodes.undo.disabled);
+});
+
+test("a saved intersection cannot silently disable contact or consume the undo step",()=>{
+  const app=studio(), {camera,nodes,toggle}=app, {m,tip}=foldedStrip();
+  app.activateModel(m);
+  const [x,y]=camera.projected[tip];
+  app.correctToward(tip+1,[x+8,y+12]);
+  const crossed=camera.points;
+  assert.ok(crossed[tip][2]<0);
+  nodes.reset.click();
+  const flat=camera.points;
+  toggle.click();
+  const guard=app.guard();
+  nodes.undo.click();
+  assert.equal(app.hint(),"undoOverlap");
+  assert.equal(app.guard(),guard);
+  assert.equal(camera.points,flat);
+  assert.ok(!nodes.undo.disabled);
+  toggle.click();
+  nodes.undo.click();
+  assert.deepEqual(camera.points,crossed);
+  nodes.undo.click();
+  assert.deepEqual(camera.points,flat);
+  assert.ok(nodes.undo.disabled);
+});
+
+test("two different grips fold together and hand off to one finger as one undoable edit",()=>{
+  const app=studio(undefined,.001,"#crane"), {canvas,camera,nodes}=app;
+  canvas.clientWidth=390;canvas.clientHeight=844;
+  app.toggle.click();
+  camera.draw();
+  const touch=(type,id,x,y)=>canvas.pointer("pointer"+type,x,y,id,"touch");
+  const start=camera.points, zoom=camera.zoom;
+  const [x,y]=camera.projected[4], [u,v]=camera.projected[0];
+  const ref=new FoldContact(camera.model,start,camera.model.vertices);
+  const advance=()=>{
+    const prev=camera.points;
+    app.tick();
+    assert.ok(S.edgeError(camera.model,camera.points)<=1e-4);
+    assert.equal(finish(ref.limit(prev,camera.points,false,true)).fraction,1);
+  };
+  touch("down",8,x-3,y);touch("down",7,u+3,v);
+  assert.deepEqual([camera.selected,camera.secondary],[5,1]);
+  assert.match(nodes.hint.textContent,/P5.*P1/);
+  assert.equal(camera.points,start);
+  touch("move",8,x-3,y-14);
+  touch("move",7,u+3,v+14);
+  assert.equal(app.frames.size,1);
+  checkGuide(app,4,x-3,y-14);
+  checkGuide(app,0,u+3,v+14,"-2");
+  assert.deepEqual(camera.target,[x,y-14]);
+  advance();
+  assert.ok(camera.points[4][2]>0 && camera.points[0][2]<0);
+  touch("down",11,200,250);
+  touch("move",11,270,250);
+  touch("up",11,270,250);
+  for(let n=0;n<80 && app.frames.size;n++) advance();
+  assert.equal(app.frames.size,0);
+  assert.ok(camera.projected[4][1]<y-10 && camera.projected[0][1]>v+10);
+  assert.equal(camera.zoom,zoom);
+  const paired=camera.points;
+  touch("up",8,x-3,y-14);
+  canvas.pointer("lostpointercapture",x-3,y-14,8,"touch");
+  assert.equal(camera.selected,1);
+  assert.equal(camera.secondary,null);
+  assert.equal(camera.points,paired);
+  touch("move",7,u+3,v+24);
+  advance();
+  assert.notDeepEqual(camera.points,paired);
+  touch("up",7,u+3,v+24);
+  assert.equal(camera.selected,null);
+  for(const id of ["drag-guide","drag-guide-2"]) assert.equal(nodes[id].style.visibility,"hidden");
+  nodes.undo.click();
+  assert.deepEqual(camera.points,start);
+  assert.ok(nodes.undo.disabled);
+});
+
+test("the two driven flaps stay independent of untouched parts and of touch order",()=>{
+  const app=studio(undefined,.001), {canvas,camera,nodes}=app;
+  const touch=(type,id,x,y)=>canvas.pointer("pointer"+type,x,y,id,"touch");
+  for(const enabled of [false,true]) {
+    if(enabled) app.toggle.click();
+    for(const drawn of [false,true]) {
+      nodes.model.change("tray");
+      if(drawn) {
+        nodes["edit-pattern"].click();
+        app.editor.change(flapPattern());
+        app.editor.action("build");
+      }
+      const m=camera.model, start=camera.points, {parts}=S.constraints(m,null);
+      const a=drawn ? m.vertices.findIndex(([x,y])=>x===2.5&&y<0) : 4;
+      const b=drawn ? m.vertices.findIndex(([x,y])=>x===-2.5&&y<0) : 6;
+      const move=order=>{
+        const targets=order.map((i,j)=>{
+          const [x,y]=camera.projected[i];
+          touch("down",10+j,x,y);
+          return [x,y+(i===a?-8:8)];
+        });
+        targets.forEach(([x,y],j)=>touch("move",10+j,x,y));
+        app.tick();
+        const result=camera.points;
+        assert.ok(S.edgeError(m,result)<=1e-4);
+        assert.notDeepEqual(result[a],start[a]);
+        assert.notDeepEqual(result[b],start[b]);
+        parts.forEach((part,i)=>{
+          if(part!==parts[a] && part!==parts[b]) assert.deepEqual(result[i],start[i]);
+        });
+        nodes.undo.click();
+        assert.deepEqual(camera.points,start);
+        assert.ok(!app.frames.size && nodes.undo.disabled);
+        return result;
+      };
+      const first=move([a,b]), reverse=move([b,a]);
+      first.forEach((p,i)=>p.forEach((z,k)=>assert.ok(Math.abs(z-reverse[i][k])<1e-9)));
+    }
+  }
+});
+
+test("same vertex, fixed point and blank touches keep the pinch mode for the entire gesture",()=>{
+  const app=studio(undefined,.001,"#crane"), {canvas,camera,nodes}=app;
+  const touch=(type,id,x,y)=>canvas.pointer("pointer"+type,x,y,id,"touch");
+  const p=camera.projected[4], q=camera.projected[18], blank=[56,234];
+  for(const [a,b] of [[p,[p[0]+8,p[1]]],[q,p],[p,q],[p,blank],[blank,p],[blank,[120,380]]]) {
+    nodes.reset.click();
+    const start=camera.points, zoom=camera.zoom;
+    touch("down",1,...a);touch("down",2,...b);
+    const x=a[0]+1.3*(b[0]-a[0]), y=a[1]+1.3*(b[1]-a[1]);
+    touch("move",2,x,y);
+    assert.ok(Math.abs(camera.zoom-1.3*zoom)<1e-9);
+    touch("move",2,...camera.projected[0]);
+    assert.equal(camera.secondary,null);
+    touch("up",2,x,y);touch("up",1,...a);
+    assert.equal(camera.points,start);
+    assert.ok(nodes.undo.disabled && !app.frames.size);
+  }
+});
+
+test("a quick dual release completes both targets, while cancellation drops unfinished work",()=>{
+  const app=studio(undefined,15), {canvas,camera,nodes}=app;
+  nodes.model.change("checker");
+  canvas.clientWidth=390;canvas.clientHeight=844;camera.draw();
+  const touch=(type,id,[x,y],dy=0)=>canvas.pointer(type,x,y+dy,id,"touch");
+  const start=camera.points, zoom=camera.zoom;
+  const a=camera.projected[12], b=camera.projected[155];
+  const move=()=>{
+    touch("pointerdown",11,a);touch("pointerdown",12,b);
+    touch("pointermove",11,a,-8);touch("pointermove",12,b,8);
+  };
+  move();
+  touch("pointerup",12,b,8);touch("lostpointercapture",12,b,8);
+  touch("pointerup",11,a,-8);touch("lostpointercapture",11,a,-8);
+  for(let i=0;i<120 && app.frames.size;i++) app.tick();
+  assert.ok(!app.frames.size);
+  assert.equal(camera.zoom,zoom);
+  assert.ok(camera.projected[12][1]<a[1] && camera.projected[155][1]>b[1]);
+  assert.ok(S.edgeError(camera.model,camera.points)<=1e-4);
+  assert.deepEqual([camera.selected,camera.secondary,camera.target],[null,null,null]);
+  nodes.undo.click();
+  assert.deepEqual(camera.points,start);
+  move();
+  app.tick();
+  assert.ok(app.frames.size);
+  touch("pointercancel",12,b);
+  touch("lostpointercapture",12,b);
+  assert.equal(camera.selected,13);
+  assert.equal(camera.secondary,null);
+  touch("pointercancel",11,a);
+  assert.deepEqual(camera.points,start);
+  assert.ok(nodes.undo.disabled && !app.frames.size);
+  assert.equal(camera.selected,null);
+  for(const id of ["drag-guide","drag-guide-2"]) assert.equal(nodes[id].style.visibility,"hidden");
+});
+
+test("holding a grip, re-gripping and balancing a rigid wing do not add phantom edits",()=>{
+  const app=studio(undefined,.001), {canvas,camera,nodes}=app;
+  nodes.model.change("tray");
+  const touch=(type,id,[x,y],dy=0)=>canvas.pointer("pointer"+type,x,y+dy,id,"touch");
+  const start=camera.points, a=camera.projected[4], b=camera.projected[5], c=camera.projected[6];
+  touch("down",1,a);touch("down",2,b);
+  touch("move",1,a,-14);touch("move",2,b,14);
+  app.tick();
+  assert.equal(camera.points,start);
+  assert.ok(nodes.undo.disabled);
+  touch("up",2,b,14);
+  touch("move",1,a,-20);
+  for(let i=0;i<30 && app.frames.size;i++) app.tick();
+  const first=camera.points;
+  assert.notDeepEqual(first[4],start[4]);
+  touch("down",3,c);
+  app.tick();
+  assert.equal(camera.points,first);
+  touch("move",1,a,-26);
+  for(let i=0;i<30 && app.frames.size;i++) app.tick();
+  assert.notDeepEqual(camera.points[4],first[4]);
+  assert.ok(camera.points[6].every((v,k)=>Math.abs(v-first[6][k])<1e-10));
+  touch("up",1,a,-26);touch("up",3,c);
+  nodes.undo.click();
+  assert.deepEqual(camera.points,start);
+  assert.ok(nodes.undo.disabled);
+});
+
+test("two grips on the eight layers transmit pressure and respect the full contact sweep",()=>{
+  const app=studio(undefined,.001), {canvas,camera,nodes}=app;
+  nodes.model.change("stack");
+  canvas.clientWidth=390;canvas.clientHeight=844;camera.draw();
+  assert.ok(app.guard());
+  const start=camera.points, zoom=camera.zoom, m=camera.model;
+  const ref=new FoldContact(m,start,m.vertices);
+  const touch=(type,id,[x,y],dy=0)=>canvas.pointer("pointer"+type,x,y+dy,id,"touch");
+  const a=camera.projected[1], b=camera.projected[7];
+  touch("down",1,a);touch("down",2,b);
+  touch("move",1,a,3);touch("move",2,b,-4);
+  let pushed=false;
+  for(let i=0;i<40 && app.frames.size;i++) {
+    const prev=camera.points;
+    app.tick();
+    pushed ||= app.hint()==="push";
+    assert.ok(S.edgeError(m,camera.points)<=1e-4);
+    assert.equal(finish(ref.limit(prev,camera.points,false,true)).fraction,1);
+  }
+  assert.ok(pushed && !app.frames.size);
+  assert.equal(camera.zoom,zoom);
+  assert.ok(camera.projected[1][1]>a[1]+2 && camera.projected[7][1]<b[1]-3);
+  const {parts}=S.constraints(m,null);
+  const moved=new Set(parts.filter((part,i)=>part && camera.points[i].some((v,j)=>Math.abs(v-start[i][j])>1e-6)));
+  assert.ok(moved.size>2);
+  touch("up",1,a,3);touch("up",2,b,-4);
+  nodes.undo.click();
+  assert.deepEqual(camera.points,start);
+  assert.ok(nodes.undo.disabled);
+});
+
+test("solo travel after the first lift is independent of the last two-finger frame timing",()=>{
+  const run=fast=>{
+    const app=studio(undefined,15,"#crane"), {canvas,camera,nodes}=app;
+    canvas.clientWidth=390;canvas.clientHeight=844;camera.draw();
+    const touch=(type,id,[x,y],dy=0)=>canvas.pointer("pointer"+type,x,y+dy,id,"touch");
+    const drain=()=>{
+      for(let i=0;i<120 && app.frames.size;i++) app.tick();
+      assert.ok(!app.frames.size);
+    };
+    const start=camera.points, a=camera.projected[4], b=camera.projected[0];
+    touch("down",1,a);touch("down",2,b);
+    touch("move",1,a,-8);touch("move",2,b,8);
+    app.tick();
+    touch("up",2,b,8);
+    assert.ok(app.frames.size);
+    if(!fast) drain();
+    touch("move",1,a,-24);touch("up",1,a,-24);
+    canvas.pointer("lostpointercapture",a[0],a[1]-24,1,"touch");
+    drain();
+    const end=camera.points;
+    assert.notDeepEqual(end,start);
+    assert.deepEqual([camera.selected,camera.secondary,camera.target],[null,null,null]);
+    nodes.undo.click();
+    assert.deepEqual(camera.points,start);
+    assert.ok(nodes.undo.disabled);
+    return end;
+  };
+  assert.deepEqual(run(true),run(false));
+});
+
+test("a phone pinch zooms without folding, including third-finger handoff and undo",()=>{
+  const app=studio(undefined,.001,"#crane"), {canvas,camera,nodes}=app;
+  canvas.clientWidth=390;canvas.clientHeight=844;
+  app.toggle.click();
+  camera.draw();
+  const touch=(type,id,x,y)=>canvas.pointer("pointer"+type,x,y,id,"touch");
+  const start=camera.points, zoom=camera.zoom, guard=app.guard();
+  const [x,y]=camera.projected[4], [u,v]=[52,640]; // Start the second finger on blank paper or background.
+  assert.equal(camera.pick(u,v,true),null);
+  touch("down",1,x,y);
+  touch("move",1,x,y-10);
+  app.tick();
+  const folded=camera.points;
+  assert.notDeepEqual(folded,start);
+  touch("down",2,u,v);
+  assert.equal(camera.target,null);
+  assert.equal(app.frames.size,0);
+  touch("move",2,u+.2*(x-u),v+.2*(y-10-v));
+  assert.ok(Math.abs(camera.zoom-.8*zoom)<1e-10);
+  touch("down",3,190,470);
+  touch("move",3,200,470);
+  assert.ok(Math.abs(camera.zoom-.8*zoom)<1e-10);
+  touch("up",1,x,y-10);
+  touch("move",3,230,470);
+  const finalZoom=camera.zoom;
+  assert.ok(finalZoom>.8*zoom);
+  touch("cancel",2,u,v);
+  touch("move",3,215,480);
+  touch("up",3,215,480);
+  assert.equal(camera.points,folded);
+  assert.equal(camera.zoom,finalZoom);
+  nodes.undo.click();
+  assert.deepEqual(camera.points,start);
+  assert.ok(nodes.undo.disabled);
+  assert.equal(camera.zoom,finalZoom);
+  assert.equal(app.guard(),guard);
+  assert.equal(finish(app.guard().limit(start,start)).fraction,1);
+});
+
+test("undo restores a tight sheet's contact candidates before repeating a drag",()=>{
+  const app=contactStudio(), {camera,nodes}=app;
+  app.activateModel(foldedChecker("checker-tight",[.56,.78]));
+  const move=i=>{
+    const [x,y]=camera.projected[45], angle=i*Math.PI/4;
+    app.correctToward(46,[x+7*Math.cos(angle),y+7*Math.sin(angle)]);
+    return camera.points;
+  };
+  const poses=[camera.points];
+  for(let i=0;i<5;i++) poses.push(move(i));
+  for(let i=4;i>=0;i--) {
+    nodes.undo.click();
+    assert.deepEqual(camera.points,poses[i]);
+    assert.deepEqual(move(i),poses[i+1]);
+    nodes.undo.click();
+  }
+  assert.ok(nodes.undo.disabled);
 });
 
 test("a direct link opens the stack demo with contact enabled",()=>{

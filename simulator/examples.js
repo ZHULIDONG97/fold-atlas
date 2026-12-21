@@ -14,6 +14,41 @@
     source: "examples.js · 12×12 checkerboard of squares and triangles"};
 })();
 
+// PaperCraneModel.m uses one-based IDs. Keep its vertex and crease order,
+// including the two extra boundary points and the short folds at the beak.
+(() => {
+  const a=10-5*Math.SQRT2, b=10-2.4*(Math.SQRT2-1), c=10-3.6/Math.SQRT2;
+  const points=[
+    [-10,-10],[0,-10],[10,-10],[10,0],[10,10],[0,10],[-10,10],[-10,0],[10,6.4],[6.4,10],
+    [0,-2*a],[a,-a],[2*a,0],[a,a],[0,2*a],[-a,a],[-2*a,0],[-a,-a],[0,0],
+    [b,7.6],[c,c],[7.6,b]
+  ];
+  const boundary=[1,2,3,4,9,5,10,6,7,8];
+  const creases=[
+    [1,11],[2,11],[3,11],[3,12],[3,13],[4,13],[13,20],[9,20],[5,20],[20,21],
+    [5,21],[5,22],[21,22],[10,22],[14,21],[15,22],[6,15],[7,15],[7,16],[7,17],
+    [8,17],[1,17],[1,18],[11,18],[11,19],[11,12],[12,19],[12,13],[13,19],[13,14],
+    [14,19],[14,15],[15,19],[15,16],[16,19],[16,17],[17,19],[17,18],[18,19]
+  ];
+  const point=id=>points[id-1];
+  const draft={outline:boundary.map(point),creases:creases.map(pair=>pair.map(point))};
+  const edges=creases.concat(CreasePattern.sides(boundary)).map(([i,j],k)=>
+    ({ends:[i-1,j-1],boundary:k>=creases.length}));
+  // The original rigid-body supports fix the triangle P17–P18–P19.
+  const fixedPanel=[17,18,19].map(id=>id-1);
+  const model=CreasePattern.build(draft,true,{points,edges,fixedPanel});
+  // Nonzero target signs agree across all three stages of PaperCraneSimulation.m.
+  // Store the assignment for FOLD export while leaving interactive dragging free.
+  const valleys=new Set([4,8,11,14,19,24,26,27,28,30,31,32,34,35,36,38,39]);
+  creases.forEach((_,i)=>{model.assignments[i]=valleys.has(i+1)?"V":"M";});
+  model.source="PaperCrane/PaperCraneModel.m";
+  model.initialView=[0,1];
+  model.viewCenter=model.vertices[18]; // The paper center P19 stays fixed.
+  model.initialZoom=1.2;
+  model.dragStep=.45;
+  FOLD_MODELS.crane=model;
+})();
+
 // Eight independent flaps share a fixed base. Their inward tips are
 // stacked in the same order and at the same elevations (radians) as the
 // eight-layer push benchmark. Only contact couples the moving flaps.

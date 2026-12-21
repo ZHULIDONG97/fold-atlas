@@ -233,7 +233,11 @@ const CreasePattern = (() => {
     for (const stroke of draft.creases) checkCrease(...stroke,draft.outline);
     const {points,edges}=mesh || graph(draft),faces=findFaces(points,edges,draft.outline);
     const areas=faces.map(f=>area(f.map(i=>points[i])));
-    const fixed=areas.indexOf(Math.max(...areas)),n=points.length;
+    // Indexed imports may specify the supporting panel by its zero-based vertex IDs.
+    const panel=mesh?.fixedPanel, n=points.length;
+    const fixed=panel ? faces.findIndex(f=>f.length===panel.length && f.every(i=>panel.includes(i)))
+                      : areas.indexOf(Math.max(...areas));
+    if (fixed<0) throw Error("fixedPanel");
     if (faces.every(f=>f.length===3)) {
       // All-triangle drawings: every free vertex is its own affine coordinate, so the solver's
       // sparse Cholesky path applies and large hand-drawn sheets stay interactive.

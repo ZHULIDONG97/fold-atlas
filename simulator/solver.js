@@ -193,7 +193,7 @@ const FoldSolver = (() => {
 
   // Both predictors target only this vertex. Keep its affine point response
   // Gx = Bᵀeᵢ, normalized at i, for retries without a tangent solve.
-  function dragInput(model, rows, node) {
+  function pointInput(model, rows, node) {
     const system = rows.parts?.[node-1] || rows;
     const picked = masterRows(model)[node-1], {index, coef} = picked, f = rows.factor;
     if (!index.length) return {system, direction: null};
@@ -221,6 +221,30 @@ const FoldSolver = (() => {
     // Leave exact corrections and independently movable parts unchanged.
     return {system, direction, picked, motionWeight, parts: rows.parts, basis: model.masterRows, rows,
       adaptiveDrag: !system.exact && !rows.parts};
+  }
+
+  // Independent driven components share one correction. Their column lists
+  // are disjoint, so the same factor can still skip every unpicked flap.
+  function joinSystems(system,other) {
+    return {...system, indices:system.indices.concat(other.indices),
+      columns:system.columns.concat(other.columns),
+      count:system.count+other.count, scale:Math.max(system.scale,other.scale),
+      vertexScale:Math.max(system.vertexScale,other.vertexScale)};
+  }
+
+  function dragInput(model,rows,node,secondNode) {
+    const input=pointInput(model,rows,node);
+    if (!secondNode || !input.direction) return input;
+    const second=pointInput(model,rows,secondNode);
+    if (node===secondNode || !second.direction) return {...input,direction:null};
+    if (input.system!==second.system) {
+      input.driver=input.system;
+      input.drivers=[input.system,second.system];
+      input.system=joinSystems(input.system,second.system);
+    }
+    input.second=second;
+    input.motionWeight=Math.min(input.motionWeight,second.motionWeight);
+    return input;
   }
 
   // The two tangent back-solves already give the 2x2 response at the
@@ -268,7 +292,7 @@ const FoldSolver = (() => {
 
   // C reads the picked point in the view plane, G = BᵀB measures motion of
   // all vertices and J differentiates the squared lengths in the active part.
-  // Solve for just the two columns Y = τ (JᵀJ + τG)⁻¹ Cᵀ, then use
+  // Solve for two columns per grip, Y = τ (JᵀJ + τG)⁻¹ Cᵀ, then use
   // Y (CY + ηI)⁻¹ δ as the damped tangent prediction. Depth stays free.
   function tangentPrediction(input, beta, delta, scale, axes, retry, sliding = false, endpoint = null, spread = 0) {
     const {system, picked} = input, {factor, n} = system;
@@ -302,18 +326,54 @@ const FoldSolver = (() => {
       l = sparse.cholesky(hessian, tau, n, tangent, buffer);
       if (!l) return null;
     }
-    const {index, coef} = picked;
-    function response(axis) {
+    function response(axis,{index,coef}=picked) {
       const rhs = vector(n);
       for (let j = 0; j < index.length; j++) for (let k = 0; k < 3; k++)
         rhs[3*index[j]+k] = tau*coef[j]*axis[k];
       return sparse.solveInPlace(l, rhs, system);
     }
-    function component(v, axis) {
+    function component(v, axis, {index,coef}=picked) {
       let value = 0;
       for (let j = 0; j < index.length; j++) for (let k = 0; k < 3; k++)
         value += coef[j]*v[3*index[j]+k]*axis[k];
       return value;
+    }
+    // Both fingers share this tangent factor. Stack the two pairs of screen
+    // axes into C, so the off-diagonal blocks of C Y couple the two grips.
+    if (input.second) {
+      const second=input.second.picked, [u,v]=axes;
+      const columns=[response(u),response(v),response(u,second),response(v,second)];
+      const gram=vector(16), target=vector(4);
+      for (let i=0;i<4;i++) {
+        const axis=axes[i%2], handle=i<2 ? picked : second, base=i<2 ? 0 : 3;
+        for (let k=0;k<3;k++) target[i]+=axis[k]*delta[base+k];
+        for (let j=0;j<=i;j++) gram[4*i+j]=component(columns[j],axis,handle);
+      }
+      let damping=eta;
+      if (input.adaptiveDrag && !retry && !endpoint) {
+        for (const i of [0,2]) {
+          const start=4*i+i; // top left of this grip's 2x2 diagonal block
+          damping=Math.min(damping,trackingDamping(input,eta,columns[i],columns[i+1],
+            gram[start],gram[start+4],gram[start+5],target[i],target[i+1]));
+        }
+      }
+      const small=cholesky(gram,damping,4);
+      if (!small) return null;
+      // newtonStep returns the negative solve. The same four columns
+      // remove the tracked motion from each contact response.
+      function add(out,rhs,weight) {
+        const w=newtonStep(small,rhs);
+        for (let j=0;j<4;j++) {
+          const f=weight*w[j], col=columns[j];
+          for (let i=0;i<n;i++) out[i]+=f*col[i];
+        }
+        return out;
+      }
+      const seed=endpoint || add(beta.slice(),target,-scale);
+      if (!sliding) return {seed};
+      const responseToContact=(row,group)=>add(solveLocal(l,row,group,tau),
+        columns.map(col=>localDot(row,col)),1);
+      return {seed,responseToContact};
     }
     const [u,v] = axes, x = response(u), y = response(v);
     const A=component(x,u), b=component(x,v), C=component(y,v);
@@ -461,7 +521,8 @@ const FoldSolver = (() => {
   }
 
   function included(input, part) {
-    return part === (input.driver || input.system) || part === input.other || input.members?.includes(part);
+    return part === (input.driver || input.system) || part === input.other ||
+      input.drivers?.includes(part) || input.members?.includes(part);
   }
 
   // Collect independent parts for a joint correction. A fresh contact
@@ -480,14 +541,11 @@ const FoldSolver = (() => {
     }
     if (!other || !driven) return input;
     if (input.pair?.other === other) return input.pair;
-    const joined = {...system, indices:system.indices.concat(other.indices),
-      columns:system.columns.concat(other.columns),
-      count:system.count+other.count, scale:Math.max(system.scale,other.scale),
-      vertexScale:Math.max(system.vertexScale,other.vertexScale)};
-    const driver = input.driver || system;
-    const members = input.other ? (input.members || [driver,input.other]).concat(other) : null;
-    return input.pair = {system:joined,driver,other,members,parts,clearance:.1*epsilon,
-      picked:input.picked,motionWeight:input.motionWeight,basis:input.basis,rows:input.rows};
+    const joined=joinSystems(system,other), driver=input.driver || system;
+    const members=input.other ? (input.members || [driver,input.other]).concat(other)
+      : input.drivers ? input.drivers.concat(other) : null;
+    return input.pair = {system:joined,driver,drivers:input.drivers,other,members,parts,clearance:.1*epsilon,
+      picked:input.picked,second:input.second,motionWeight:input.motionWeight,basis:input.basis,rows:input.rows};
   }
 
   // Positive contributions increase the gap. Across independent parts the
@@ -661,7 +719,8 @@ const FoldSolver = (() => {
     // These multipliers measure the displacement projection only.
     predict.transmittedMotion = (group, from, to, epsilon, corrected) => {
       const members=group.members || [group.driver,group.other];
-      const reached=new Set([group.driver]), tol=epsilon*.01;
+      const drivers=group.drivers || [group.driver];
+      const reached=new Set(drivers), tol=epsilon*.01;
       let before;
       do {
         before=reached.size;
@@ -694,7 +753,7 @@ const FoldSolver = (() => {
           for (let i=k;i<k+3;i++) restored[i]=beta[i];
         }
       }
-      return {motion:restored,pushing:reached.size>1};
+      return {motion:restored,pushing:reached.size>drivers.length};
     };
     // Keep only the scalar gap lost to correction, in world units.
     predict.correctionLoss = (corrected, cap) => {
@@ -743,12 +802,11 @@ const FoldSolver = (() => {
     const length=norm(delta), picked=input.picked, mag=norm(picked.coef);
     if (!(length>0 && mag>0)) return null;
     const axis=delta.map(v=>v/length);
-    return {beta,axis,unit:length*scale/mag,mag};
+    return {beta,axis,picked,unit:length*scale/mag,mag};
   }
 
-  function protectDirection(input,seed,protect) {
-    const anchor=input.anchor, picked=input.picked;
-    const {axis,beta,unit,mag}=anchor;
+  function directionCut(anchor,seed,system) {
+    const {axis,beta,unit,mag,picked}=anchor;
     // Read only the picked point. Allocate the linear row lazily, once
     // per pointer target, even if the slide solver tries several seeds.
     let reach=0;
@@ -756,9 +814,9 @@ const FoldSolver = (() => {
       const i=3*picked.index[j]+k;
       reach+=axis[k]*picked.coef[j]/mag*(seed[i]-beta[i]);
     }
-    if (!(reach>0 && reach<=.15*unit)) return protect;
+    if (!(reach>0 && reach<=.15*unit)) return null;
     if (!anchor.row) {
-      const values=vector(input.system.n);
+      const values=vector(system.n);
       for (let j=0;j<picked.index.length;j++) for (let k=0;k<3;k++)
         values[3*picked.index[j]+k]=axis[k]*picked.coef[j]/mag;
       anchor.row=localRow(values);
@@ -767,22 +825,33 @@ const FoldSolver = (() => {
     // stays hard. Damping retries and late iterations can give up this
     // preference without changing the original contact / edge tests.
     const base=Math.min(.35*reach,.025*unit);
-    const row=anchor.row, soft=5/input.system.vertexScale;
-    const all=[...(protect?.contacts||[]),{row,base,soft}];
+    const row=anchor.row, soft=5/system.vertexScale;
+    return {row,base,soft,weak:reach<=.025*unit};
+  }
+
+  function protectDirection(input,seed,protect) {
+    const {system,anchor,second}=input;
+    const first=anchor && directionCut(anchor,seed,system);
+    const other=second?.anchor && directionCut(second.anchor,seed,system);
+    if (!first && !other) return protect;
+    const ref=anchor || second.anchor, {beta}=ref;
+    const all=[...(protect?.contacts||[])];
+    if (first) all.push(first);
+    if (other) all.push(other);
     const guarded=(l,system,pose,step,it,attempt)=>{
       if (it>3 || attempt>0) return protect ? protect(l,system,pose,step) : {d:step,contactWork:0};
       return correctionCuts(all,beta,l,system,pose,step);
     };
-    // Only the smallest motions risk being erased by the accepted
-    // residual of the starting pose. Reuse the existing capped offset.
-    guarded.offsets=protect?.offsets || (reach<=.025*unit
-      ? (anchor.offsets??=contactOffsets(input.system,beta)) : null);
+    // Keep separate soft floors, but count contact cuts and offsets only once.
+    guarded.offsets=protect?.offsets || (first?.weak || other?.weak
+      ? (ref.offsets??=contactOffsets(system,beta)) : null);
     return guarded;
   }
 
   function* correctDrag(input, beta, delta, scale, accept, valid, axes = null, retry = false) {
-    const {system, direction} = input;
-    input.anchor=axes && !retry ? setupDirection(input,beta,delta,scale) : null;
+    const {system, direction, second} = input;
+    input.anchor=axes && !retry ? setupDirection(input,beta,second ? delta.slice(0,3) : delta,scale) : null;
+    if (second) second.anchor=axes && !retry ? setupDirection(second,beta,delta.slice(3),scale) : null;
     let seed;
     if (axes) {
       seed = tangentPrediction(input, beta, delta, scale, axes, retry)?.seed;
@@ -796,6 +865,10 @@ const FoldSolver = (() => {
         seed[3*j] += step*delta[0];
         seed[3*j+1] += step*delta[1];
         seed[3*j+2] += step*delta[2];
+        if (second) {
+          const s=scale*second.direction[j];
+          for (let k=0;k<3;k++) seed[3*j+k]+=s*delta[3+k];
+        }
       }
     }
     return yield* correctDragSeed(input, seed, accept, valid, !!axes);
@@ -809,7 +882,7 @@ const FoldSolver = (() => {
     // Further unconstrained residual reduction can undo a near-flat fold.
     const lambda = system.modal ? 1e-6 : 1e-8;
     const gnDrag = projected && !system.exact ? input : null;
-    if (gnDrag && input.anchor) protect=protectDirection(input,seed,protect);
+    if (gnDrag && (input.anchor || input.second?.anchor)) protect=protectDirection(input,seed,protect);
     return correctSteps(seed, system, lambda, false, system.modal && !protect ? null : accept, valid, gnDrag, protect, budget);
   }
 

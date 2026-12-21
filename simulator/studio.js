@@ -4,6 +4,7 @@ const camera=new FoldView(canvas);
 const menu=document.getElementById("model");
 const hint=document.getElementById("hint");
 const languageButton=document.getElementById("language");
+const undoButton=document.getElementById("undo");
 const editButton=document.getElementById("edit-pattern");
 const contactToggle=document.getElementById("contact-toggle");
 const contactKey="foldatlas-contact";
@@ -12,9 +13,10 @@ const options=Array.from(menu.options,option=>({option,zh:option.text,en:option.
 const textByLanguage={
   zh:{
     title:"实时折纸",models:"选择折纸构型",reset:"还原构型与视角",exportFile:"导出当前构型为 FOLD",
+    undo:"撤销上一步折叠",undoOverlap:"上一构型有面板相交 · 关闭面板接触后可撤销",
     canvas:canvas.getAttribute("aria-label"),fixedPoint:"固定点",panel:"金色面板固定",pin:"仅固定金色节点 P{n}",
-    gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖动白点折叠 · 滑动空白旋转 · 双指缩放",
-    drag:"正在拖动 P{n}",fixed:"固定节点 P{n}",onPanel:"P{n} 属于固定面板",
+    gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖白点折叠 · 拖空白旋转 · 双指拖不同白点折叠 · 其他位置捏合缩放",
+    drag:"正在拖动 P{n}",dual:"双指折叠 · P{n} 和 P{m}",fixed:"固定节点 P{n}",onPanel:"P{n} 属于固定面板",
     keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制",
     press:"向下拖动橙色点 P{n} 推动各层 · 向上拉开",freeStack:"开启面板接触可传递推力 · 当前各层可相互穿过",
     contactLabel:"面板接触",enableContact:"开启接触，防止穿透，允许贴面滑动和顶推可动面板",disableContact:"关闭接触，允许面板相互穿过",
@@ -23,10 +25,11 @@ const textByLanguage={
   },
   en:{
     title:"Live origami",models:"Choose an origami model",reset:"Reset model and view",exportFile:"Export current model as FOLD",
-    canvas:"3D origami. Drag a white vertex to fold. Drag the background to rotate. Pinch or scroll to zoom. With the view focused, use the bracket keys to select a vertex, the arrow keys to move it, and Escape to deselect.",
+    undo:"Undo last fold",undoOverlap:"The previous pose has intersecting panels. Turn off contact to undo.",
+    canvas:"3D origami. Drag a white vertex to fold. Drag the background to rotate. Touch two different white vertices to fold both. Pinch elsewhere or scroll to zoom. With the view focused, use the bracket keys to select a vertex, the arrow keys to move it, and Escape to deselect.",
     fixedPoint:"Fixed",panel:"Gold panel fixed",pin:"Gold vertex P{n} fixed",
-    gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag a vertex to fold · Swipe background to rotate · Pinch to zoom",
-    drag:"Dragging P{n}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
+    gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag one or two vertices to fold · Swipe background to rotate · Pinch elsewhere to zoom",
+    drag:"Dragging P{n}",dual:"Folding P{n} and P{m}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
     keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction",
     press:"Drag orange P{n} down to push the stack · Lift to separate",freeStack:"Turn on contact to push the stack · Layers can currently pass through each other",
     contactLabel:"Panel contact",enableContact:"Prevent crossings and allow panels to slide and push each other",disableContact:"Allow panels to pass through each other",
@@ -42,10 +45,51 @@ const usesContact=(current=model)=>current?.stackLayers ? stackContact : contact
 let model, fixedNodes, rows, beta, contact, contactReference, gesture=null, frame=0;
 const touchPoints=new Map();
 
+// Save the master displacements once per accepted edit. Neither
+// intermediate solver iterations nor changes of camera consume undo steps.
+const poseHistory=[];
+const undoLimit=100;
+let arrowEdit=null;
+function clearPoseHistory() {
+  poseHistory.length=0;
+  undoButton.disabled=true;
+}
+function rememberPose(next,contactState) {
+  if(!beta.some((x,i)=>x!==next[i])) return false;
+  if(poseHistory.length===undoLimit) poseHistory.shift();
+  poseHistory.push({beta:beta.slice(),contactState});
+  undoButton.disabled=false;
+  return true;
+}
+function undoPose() {
+  if(!model || editor.active) return;
+  // A quick release may still be waiting for its first accepted frame.
+  // Cancel that gesture without consuming the preceding completed edit.
+  if(gesture?.node && !gesture.saved && (frame || job)) {finish();return;}
+  const previous=poseHistory.at(-1);
+  if(!previous) return;
+  const points=FoldSolver.coordinates(model,previous.beta);
+  let guard=contact;
+  if(guard && !guard.restore(previous.contactState)) {
+    try {guard=new FoldContact(model,points,contactReference);}
+    catch {
+      // This pose may have been folded with contact off. Keep both the
+      // live pose and its history until the user chooses to turn it off.
+      showHint("undoOverlap");
+      return;
+    }
+  }
+  beta=poseHistory.pop().beta;
+  camera.points=points;
+  contact=guard;
+  undoButton.disabled=!poseHistory.length;
+  finish();
+}
+
 function showHint(kind="idle",node=0) {
   hintKind=kind;hintNode=node;
   if(!model || editor.active) return;
-  if(kind==="contactInvalid") hint.dataset.error="";
+  if(kind==="contactInvalid" || kind==="undoOverlap") hint.dataset.error="";
   else delete hint.dataset.error;
   const words=textByLanguage[language];
   if(kind==="idle") {
@@ -56,6 +100,8 @@ function showHint(kind="idle",node=0) {
     const support=model.fixedFace==null?words.pin.replace("{n}",model.fixedNode):words.panel;
     hint.textContent=support+" · "+(matchMedia("(pointer:coarse)").matches?words.touch:words.gestures);
     if (menu.value==="custom" && model.faces.length===1) hint.textContent=draftWords[language].single;
+  } else if(kind==="drag" && gesture?.second) {
+    hint.textContent=words.dual.replace("{n}",node).replace("{m}",gesture.second.node);
   } else hint.textContent=words[kind].replace("{n}",node);
 }
 
@@ -72,6 +118,8 @@ function setLanguage(value) {
     const dof=FOLD_MODELS[item.option.value]?.mobility;
     item.option.text=item[language]+(dof==null?"":" · "+dof+(english?" DOF":" 自由度"));
   }
+  undoButton.title=words.undo+" (Ctrl+Z / ⌘Z)";
+  undoButton.setAttribute("aria-label",words.undo);
   for(const [id,label] of [["reset",words.reset],["export",words.exportFile]]) {
     const button=document.getElementById(id);button.title=label;button.setAttribute("aria-label",label);
   }
@@ -120,11 +168,12 @@ function openEditor() {
   menu.value="custom";
   model=null;contact=null;contactReference=null;camera.model=null;camera.drawPattern=()=>editor.draw();
   labelContact();
-  editButton.hidden=true;
+  clearPoseHistory();
+  editButton.hidden=undoButton.hidden=true;
   document.getElementById("reset").hidden=true;document.getElementById("export").hidden=true;
   editor.open();
 }
-function activateModel(next) {
+function activateModel(next,reset=false) {
   // Built-in models ship an orthonormal null-space basis; the solver works on its master-node form.
   if(!next.sparse) next=next.masterForm||(next.masterForm=FoldSolver.toMasters(next));
   // Leave an invalid drawing in the editor. Each activation (including reset)
@@ -136,9 +185,11 @@ function activateModel(next) {
   const reference=next.renderPieces ? next.vertices : points;
   const nextContact=usesContact(next) ? new FoldContact(next,points,reference) : null;
   editor.leave();camera.drawPattern=null;finish();
+  if(reset) rememberPose(initial);
+  else clearPoseHistory();
   model=next;contact=nextContact;contactReference=reference;
   document.getElementById("reset").hidden=false;document.getElementById("export").hidden=false;
-  editButton.hidden=false;labelDrawingEntry();labelContact();
+  editButton.hidden=undoButton.hidden=false;labelDrawingEntry();labelContact();
   canvas.setAttribute("aria-label",textByLanguage[language].canvas);
   fixedNodes=FoldSolver.supportNodes(model);
   rows=FoldSolver.constraints(model,null);
@@ -156,20 +207,25 @@ function loadModel() {
 
 // Drive the picked point toward the cursor in the view plane. The depth component is free.
 // A bounded prediction and the project's LM correction produce each displayed configuration.
-function correctToward(node,target) {
-  const steps=dragSteps(node,target);
+function correctToward(node,target,edit) {
+  const steps=dragSteps(node,target,edit);
   for(;;) {const step=steps.next();if(step.done) return step.value;}
 }
-function* dragSteps(node,target) {
+function* dragSteps(node,target,edit) {
   const [x,y]=camera.projected[node-1];
   const dx=target[0]-x, dy=target[1]-y;
-  const distance=Math.hypot(dx,dy), minProgress=.035;
+  // Snapshot both targets for this solve. Pointer events may update either
+  // finger while the corrector is suspended between animation frames.
+  const drag=gesture?.node===node ? gesture : {};
+  const second=drag.second, target2=second?.target;
+  const p2=second && camera.projected[second.node-1];
+  const sx=second ? target2[0]-p2[0] : 0, sy=second ? target2[1]-p2[1] : 0;
+  const distance=second ? Math.hypot(dx,dy,sx,sy) : Math.hypot(dx,dy), minProgress=.035;
   if(distance<.65) return false;
   const delta=camera.worldDisplacement(dx,dy);
-  // Cache only within this gesture. Both touch and pointer drags keep the
-  // view orientation fixed until the gesture ends.
-  const drag=gesture?.node===node ? gesture : {};
-  const input=drag.input ??= FoldSolver.dragInput(model,rows,node);
+  if(second) delta.push(...camera.worldDisplacement(sx,sy));
+  const action=edit || drag;
+  const input=drag.input ??= FoldSolver.dragInput(model,rows,node,second?.node);
   if(!input.direction) return false;
   const axes=drag.axes ??= [
     camera.worldDisplacement(camera.scale,0),camera.worldDisplacement(0,camera.scale)
@@ -199,10 +255,14 @@ function* dragSteps(node,target) {
       const accept=b=>edgeError(b)<=5e-5, valid=b=>edgeError(b)<=1e-4;
       const solution=yield* FoldSolver.correctDrag(input,beta,delta,scale,accept,valid,
         project ? axes : null, retry>0);
-      const cursorError=(fraction=1)=>{
-        const p0=camera.points[node-1], p1=points[node-1];
+      const gripError=(id,u,v,fraction)=>{
+        const p0=camera.points[id-1], p1=points[id-1];
         const shift=axis=>camera.scale*((p1[0]-p0[0])*axis[0]+(p1[1]-p0[1])*axis[1]+(p1[2]-p0[2])*axis[2]);
-        return Math.hypot(dx-fraction*shift(axes[0]),dy-fraction*shift(axes[1]));
+        return Math.hypot(u-fraction*shift(axes[0]),v-fraction*shift(axes[1]));
+      };
+      const cursorError=(fraction=1)=>{
+        const first=gripError(node,dx,dy,fraction);
+        return second ? Math.hypot(first,gripError(second.node,sx,sy,fraction)) : first;
       };
       // Apply the same shape and cursor checks to shortened and sliding steps.
       const usable=(candidate,step)=>{
@@ -220,6 +280,7 @@ function* dragSteps(node,target) {
       let iterations=solution.iterations;
       let candidate=solution.beta, sliding=false, pushed=false, chain=null;
       if(contact) {
+        if(!action.saved && action.contactState===undefined) action.contactState=contact.checkpoint();
         let step=scale;
         // Even the free drag can rotate both sides of a remote contact.
         // Let CCD test a rotating separating axis before subdividing.
@@ -245,7 +306,7 @@ function* dragSteps(node,target) {
         // panel when the approach is corrected. Keep that second hit.
         const minAdvance=.01;
         const remote=project && limit.plane && !limit.plane.vertices.some((i,j)=>
-          i===node-1 && Math.abs(limit.plane.weights[j])>1e-12);
+          (i===node-1 || (second && i===second.node-1)) && Math.abs(limit.plane.weights[j])>1e-12);
         // Resolve early self-contact jointly. A subpixel gap also counts
         // as near even if co-moving panels take most of a step to close it.
         const closeHit=()=>limit.plane &&
@@ -257,7 +318,9 @@ function* dragSteps(node,target) {
         const sameFeature=feature=>feature && limit.feature?.every((v,i)=>v===feature[i]);
         const jam=drag.jam;
         const repeated=jam?.pose===beta && sameFeature(jam.feature) &&
-          dx*jam.u+dy*jam.v>=jam.distance && Math.abs(dx*jam.v-dy*jam.u)<.65;
+          (second ? distance>=jam.distance && Math.hypot(dx-distance*jam.u,dy-distance*jam.v,
+            sx-distance*jam.s,sy-distance*jam.t)<.65
+            : dx*jam.u+dy*jam.v>=jam.distance && Math.abs(dx*jam.v-dy*jam.u)<.65);
         const pair=project && !repeated && closeHit()
           ? FoldSolver.contactInput(input,limit.plane,contact.epsilon) : null;
         // A tiny fraction can still be a useful approach on a long drag.
@@ -459,7 +522,8 @@ function* dragSteps(node,target) {
             cached=null;transfer=null;trials=0;
           }
           if(!sliding && partial) sliding=yield* shorten(partial,stopError-minGain);
-          if(!sliding) drag.jam={pose:beta,feature:limit.feature,u:dx/distance,v:dy/distance,distance};
+          if(!sliding) drag.jam={pose:beta,feature:limit.feature,u:dx/distance,v:dy/distance,
+            s:sx/distance,t:sy/distance,distance};
         }
         // Once contact is established never retry through it with a point step.
         if(touching && !sliding) {
@@ -477,6 +541,10 @@ function* dragSteps(node,target) {
         const adjustment=Math.min(1.5,targetIterations/iterations);
         drag.stepFactor=Math.max(.25,Math.min(1,stepFactor*adjustment));
       }
+      // Opposing grips can cancel exactly apart from roundoff. Keep the
+      // original pose and undo stack for sub-micropixel differences.
+      if(second && !candidate.some((v,i)=>Math.abs(v-beta[i])*camera.scale>1e-7)) return false;
+      if(!action.saved) action.saved=rememberPose(candidate,action.contactState);
       beta=candidate;
       camera.points=points;
       drag.chain=chain;
@@ -484,7 +552,11 @@ function* dragSteps(node,target) {
       else if(!touching && (hintKind==="contact" || hintKind==="slide" || hintKind==="push")) showHint(gesture?"drag":"keys",node);
       camera.draw();
       const p=camera.projected[node-1];
-      const remaining=Math.hypot(target[0]-p[0],target[1]-p[1]);
+      let remaining=Math.hypot(target[0]-p[0],target[1]-p[1]);
+      if(second) {
+        const q=camera.projected[second.node-1];
+        remaining=Math.hypot(remaining,target2[0]-q[0],target2[1]-q[1]);
+      }
       return remaining>.65 && distance-remaining>minProgress;
     } catch(error) {
       if(touching) { showHint("contact"); return false; }
@@ -511,7 +583,8 @@ function updateDrag() {
     const step=job.next();
     if(step.done) {
       job=null;
-      if(gesture.released && !gesture.pending) finish();
+      if(gesture.handoff && !gesture.pending) resumeGrip();
+      else if(gesture.released && !gesture.pending) finish();
       else if(step.value || gesture.pending) queueCorrection();
       return;
     }
@@ -519,9 +592,13 @@ function updateDrag() {
   }
   queueCorrection();
 }
-function clearDrag() {
+function cancelCorrection() {
   if(frame) cancelAnimationFrame(frame);
-  frame=0;job=null;
+  frame=0;job=null;arrowEdit=null;
+}
+function clearDrag() {
+  cancelCorrection();
+  camera.secondary=null;
   gesture=null;camera.selected=null;camera.hovered=null;camera.target=null;
   camera.clearGuide();
   showHint();delete canvas.dataset.cursor;
@@ -552,10 +629,77 @@ function localPoint(e) {
   const rect=canvas.getBoundingClientRect();
   return [e.clientX-rect.left,e.clientY-rect.top];
 }
-function setTarget(x,y) {
-  const target=[x+gesture.offset[0],y+gesture.offset[1]];
-  if(camera.target && target[0]===camera.target[0] && target[1]===camera.target[1]) return;
-  camera.target=target;gesture.pending=true;
+// Changing the number of grips invalidates the tangent factor, contact
+// hints and pending correction, but the entire touch sequence is one edit.
+function replaceGrip(pointer,node,offset) {
+  const {saved,contactState}=gesture;
+  cancelCorrection();
+  gesture={pointer,node,offset,saved,contactState,pending:false};
+  camera.selected=node;camera.secondary=null;camera.target=null;
+  camera.clearGuide();
+}
+function beginDual(pointer,node,x,y) {
+  const first=gesture, p=camera.projected[node-1];
+  const position=touchPoints.get(first.pointer), primary=camera.projected[first.node-1];
+  // Consume a queued first-finger move, but do not restart a settled drag
+  // simply because a second finger landed.
+  const target=(first.pending || job || frame) && camera.target;
+  const offset=target ? first.offset : [primary[0]-position[0],primary[1]-position[1]];
+  replaceGrip(first.pointer,first.node,offset);
+  gesture.second={pointer,node,offset:[p[0]-x,p[1]-y],target:p.slice(0,2)};
+  camera.secondary=node;
+  camera.target=target || primary.slice(0,2);
+  camera.moveGuide(first.node,...position);
+  camera.moveGuide(node,x,y,1);
+  if(target) {gesture.pending=true;queueCorrection();}
+  showHint("drag",first.node);
+  camera.draw();
+}
+function resumeGrip() {
+  const {pointer,origin:[x,y],end}=gesture.handoff;
+  const position=end || touchPoints.get(pointer);
+  const moved=position[0]!==x || position[1]!==y;
+  if(end && !moved) {finish();return;}
+  const {node}=pointer===gesture.pointer ? gesture : gesture.second;
+  // Rebase the remaining finger at the accepted pose, keeping any actual
+  // travel since the other finger lifted while the last pair solve ran.
+  const [u,v]=camera.projected[node-1];
+  replaceGrip(pointer,node,[u-x,v-y]);
+  showHint("drag",node);
+  if(moved) {
+    if(end) {gesture.released=true;gesture.pointer=null;}
+    else camera.moveGuide(node,...position);
+    setTarget(...position);
+  }
+  camera.draw();
+}
+function endDual(e,cancel=false) {
+  if(!gesture?.second) return false;
+  // A normal lift can be followed by lostpointercapture for the same ID.
+  if(!touchPoints.delete(e.pointerId)) return true;
+  camera.clearGuide();
+  if(gesture.handoff) {
+    // A second lift may precede the final paired correction. Replay only
+    // travel after the first lift as a single-grip move at the new pose.
+    if(cancel) finish();
+    else {gesture.handoff.end=localPoint(e);gesture.released=true;}
+    return true;
+  }
+  if(!cancel) setTarget(...localPoint(e),e.pointerId===gesture.second.pointer);
+  const [[pointer,origin]]=touchPoints;
+  gesture.handoff={pointer,origin};
+  if(!cancel && (job || gesture.pending)) {
+    if(frame) cancelAnimationFrame(frame);
+    updateDrag();
+  } else resumeGrip();
+  return true;
+}
+function setTarget(x,y,secondary=false) {
+  const grip=secondary ? gesture.second : gesture;
+  const owner=secondary ? grip : camera;
+  const target=[x+grip.offset[0],y+grip.offset[1]];
+  if(owner.target && target[0]===owner.target[0] && target[1]===owner.target[1]) return;
+  owner.target=target;gesture.pending=true;
   showHint("drag",gesture.node);
   queueCorrection();
 }
@@ -563,12 +707,19 @@ canvas.addEventListener("pointerdown",e=>{
   if(gesture?.released) finish();
   const touch=e.pointerType==="touch";
   if(e.button!==0 || (gesture && !(touch && touchPoints.size))) return;
+  if(gesture?.handoff) resumeGrip();
+  if(gesture?.second) return; // A third finger cannot steal either grip.
   const [x,y]=localPoint(e);
   canvas.setPointerCapture(e.pointerId);
   if(touch) {
     touchPoints.set(e.pointerId,[x,y]);
     if(touchPoints.size>=2) {
       if(touchPoints.size===2) {
+        const node=camera.pick(x,y,true);
+        if(gesture?.node && node && node!==gesture.node && !fixedNodes.includes(node)) {
+          beginDual(e.pointerId,node,x,y);
+          return;
+        }
         clearDrag();
         gesture={pinch:true,span:touchSpan(),zoom:camera.zoom};
         camera.draw();
@@ -604,6 +755,13 @@ canvas.addEventListener("pointermove",e=>{
     camera.hovered=node;canvas.dataset.cursor=fixedNodes.includes(node)?"fixed":node?"node":"";
     camera.draw();return;
   }
+  if(gesture.second) {
+    if(!touchPoints.has(e.pointerId)) return;
+    const secondary=e.pointerId===gesture.second.pointer;
+    camera.moveGuide(secondary ? gesture.second.node : gesture.node,x,y,secondary ? 1 : 0);
+    if(!gesture.handoff) setTarget(x,y,secondary);
+    return;
+  }
   if(gesture.pointer!==e.pointerId) return;
   const anchor=gesture.fixedNode || gesture.node;
   if(anchor) {
@@ -616,7 +774,7 @@ canvas.addEventListener("pointermove",e=>{
   camera.draw();
 });
 canvas.addEventListener("pointerup",e=>{
-  if(endPinchTouch(e.pointerId) || gesture?.pointer!==e.pointerId) return;
+  if(endDual(e) || endPinchTouch(e.pointerId) || gesture?.pointer!==e.pointerId) return;
   if(gesture.node) {
     // A quick move and release can arrive between two animation frames.
     const [x,y]=localPoint(e);
@@ -636,7 +794,7 @@ canvas.addEventListener("pointerup",e=>{
 });
 for(const type of ["pointercancel","lostpointercapture"]) {
   canvas.addEventListener(type,e=>{
-    if(!endPinchTouch(e.pointerId) && gesture?.pointer===e.pointerId) finish();
+    if(!endDual(e,true) && !endPinchTouch(e.pointerId) && gesture?.pointer===e.pointerId) finish();
   });
 }
 window.addEventListener("blur",()=>{if (!editor.active) finish();});
@@ -650,10 +808,10 @@ canvas.addEventListener("wheel",e=>{
   setZoom(camera.zoom*Math.exp(-Math.sign(e.deltaY)*.1));
 },{passive:false});
 canvas.addEventListener("keydown",e=>{
-  if(gesture?.released) finish();
-  if(gesture) return;
   const key=e.key;
   if(!["[","]","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","+","=","-","Home","Escape"].includes(key)) return;
+  if(gesture?.released) finish();
+  if(gesture) return;
   e.preventDefault();
   if(key==="Escape") {finish();return;}
   if(key==="Home") {camera.reset();showHint();return;}
@@ -670,7 +828,10 @@ canvas.addEventListener("keydown",e=>{
     const dy=key==="ArrowUp"?-1:key==="ArrowDown"?1:0;
     if(camera.selected) {
       const [x,y]=camera.projected[camera.selected-1];
-      correctToward(camera.selected,[x+dx*12,y+dy*12]);
+      // A held arrow key is one edit, even when the OS repeats keydown.
+      if(!e.repeat || arrowEdit?.key!==key || arrowEdit.node!==camera.selected)
+        arrowEdit={key,node:camera.selected};
+      correctToward(camera.selected,[x+dx*12,y+dy*12],arrowEdit);
     } else {
       camera.yaw+=dx*.12;camera.pitch=Math.max(-1.55,Math.min(Math.PI/2,camera.pitch-dy*.12));
     }
@@ -684,7 +845,15 @@ languageButton.addEventListener("click",()=>{
   setLanguage(language==="zh"?"en":"zh");
   try {localStorage.setItem("fold-atlas-language",language==="en"?"en":"zh-CN");} catch { /* Restricted file viewer. */ }
 });
-document.getElementById("reset").addEventListener("click",()=>activateModel(model));
+undoButton.addEventListener("click",undoPose);
+window.addEventListener("keydown",e=>{
+  if(editor.active || e.defaultPrevented || e.isComposing || e.shiftKey || e.altKey ||
+      !(e.ctrlKey || e.metaKey) || e.key.toLowerCase()!=="z") return;
+  if(e.target?.isContentEditable || /^(INPUT|TEXTAREA)$/.test(e.target?.tagName)) return;
+  e.preventDefault();
+  if(!e.repeat) undoPose();
+});
+document.getElementById("reset").addEventListener("click",()=>activateModel(model,true));
 document.getElementById("export").addEventListener("click",()=>{
   const file={file_spec:1.2,file_creator:"Fold Atlas",file_title:menu.selectedOptions[0].textContent,
     frame_classes:["foldedForm"],frame_unit:"unit",vertices_coords:camera.points,
@@ -703,4 +872,5 @@ try {savedLanguage=localStorage.getItem("fold-atlas-language") || localStorage.g
 setLanguage(savedLanguage);
 if (location.hash==="#draw") menu.value="custom";
 else if (location.hash==="#stack") menu.value="stack";
+else if (location.hash==="#crane") menu.value="crane";
 loadModel();

@@ -13,8 +13,9 @@ html,body{height:100%;margin:0;overflow:hidden}
 #mesh[data-cursor=node]{cursor:move}
 #mesh[data-cursor=fixed]{cursor:not-allowed}
 #mesh:focus-visible{outline:2px solid #8aa593;outline-offset:-3px}
-#drag-guide{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;visibility:hidden}
-#drag-tip{fill:#c66d37;stroke:#fffaea;stroke-width:1.25}
+#drag-guide,#drag-guide-2{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;visibility:hidden}
+#drag-tip,#drag-tip-2{fill:#c66d37;stroke:#fffaea;stroke-width:1.25}
+#drag-tip-2{fill:#228577}
 .topbar{position:absolute;top:max(20px,env(safe-area-inset-top));left:clamp(16px,3vw,50px);right:clamp(16px,3vw,50px);
   display:flex;align-items:center;justify-content:space-between;pointer-events:none}
 h1{display:flex;align-items:center;gap:10px;margin:0;font:650 26px/1 "Bricolage Grotesque","Segoe UI",sans-serif;letter-spacing:-1.35px}
@@ -34,6 +35,7 @@ select{font-size:13px;padding:6px 2px 6px 7px;margin-right:7px}
 .tools{min-width:0}.tools select{min-width:0;max-width:clamp(150px,24vw,255px)}
 .tools button,h1{flex:none}
 button{width:32px;height:30px;display:grid;place-content:center;border-radius:4px}
+#undo:disabled{opacity:.38;background:transparent;cursor:default}
 button:hover{background:#e7eee4}button:focus-visible,select:focus-visible{outline:2px solid #987746}
 svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
 footer{position:absolute;bottom:max(20px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);
@@ -81,4 +83,8 @@ noscript{position:absolute;inset:45% 0 auto;text-align:center}
   .topbar{gap:9px}.tools select{max-width:clamp(80px,28vw,150px);margin-right:2px}
   #language{padding:0 5px}.tools button:not(#language){width:27px}
   footer{bottom:13px;font-size:11px;padding:5px 9px;white-space:normal;text-align:center;width:max-content;max-width:calc(100% - 22px)}
+}
+@media(max-width:360px){
+  .studio-identity>span{display:none}h1 a{font-size:0;gap:0}
+  .tools{flex:1}.tools select{flex:1;max-width:none}
 }
