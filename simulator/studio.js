@@ -616,7 +616,8 @@ function touchSpan() {
   return b?Math.max(1,Math.hypot(b[0]-a[0],b[1]-a[1])):0;
 }
 function setZoom(value) {
-  camera.zoom=Math.max(.35,Math.min(3,value));camera.draw();
+  if(!Number.isFinite(value)) return;
+  camera.zoom=Math.max(.35,value);camera.draw();
 }
 function endPinchTouch(id) {
   if(!gesture?.pinch || !touchPoints.delete(id)) return false;

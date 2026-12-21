@@ -245,6 +245,7 @@ function studio(storage,clockStep=15,hash="") {
     const listeners={}, attrs={}, label={};
     return {
       addEventListener(type,f) { (listeners[type]??=[]).push(f); },
+      wheel(deltaY) { for(const f of listeners.wheel||[]) f({deltaY,preventDefault:noop}); },
       keydown(e) { for(const f of listeners.keydown||[]) { f(e);if(e.stopped) break; } },
       change(value) { this.value=value; for (const f of listeners.change||[]) f(); },
       click() { for (const f of listeners.click||[]) f(); },
@@ -2184,6 +2185,50 @@ test("solo travel after the first lift is independent of the last two-finger fra
     return end;
   };
   assert.deepEqual(run(true),run(false));
+});
+
+test("the default checker is centered and fills the short side after a resize or reset",()=>{
+  const app=studio(), {canvas,camera,nodes}=app;
+  nodes.model.change("checker");
+  for(const [w,h] of [[320,568],[390,844],[844,390],[768,1024],[1440,900]]) {
+    canvas.clientWidth=w;canvas.clientHeight=h;camera.draw();
+    const x=camera.projected.map(p=>p[0]), y=camera.projected.map(p=>p[1]);
+    const left=Math.min(...x), right=Math.max(...x), top=Math.min(...y), bottom=Math.max(...y);
+    assert.ok(Math.abs(left+right-w)<1e-8);
+    assert.ok(right-left>.86*Math.min(w,h));
+    assert.ok(Math.min(left,w-right,top,h-bottom)>12);
+    const original=camera.projected;
+    app.key("+");app.key("ArrowRight");app.key("Home");
+    assert.deepEqual(camera.projected,original);
+  }
+});
+
+test("pinch, wheel and keyboard zoom past 3 without moving vertices or adding undo steps",()=>{
+  const app=studio(), {canvas,camera,nodes}=app;
+  nodes.model.change("checker");
+  canvas.clientWidth=390;canvas.clientHeight=844;camera.draw();
+  const start=camera.points, zoom=camera.zoom, scale=camera.scale;
+  const touch=(type,id,x)=>canvas.pointer("pointer"+type,x,160,id,"touch");
+  touch("down",1,80);touch("down",2,135);
+  touch("move",2,300);
+  touch("up",2,300);touch("up",1,80);
+  assert.equal(camera.zoom,4*zoom);
+  assert.equal(camera.scale,4*scale);
+  canvas.wheel(-1);
+  assert.ok(camera.zoom>4*zoom);
+  app.key("Home");
+  for(let i=0;i<15;i++) canvas.wheel(-1);
+  assert.ok(camera.zoom>4*zoom);
+  app.key("Home");
+  for(let i=0;i<24;i++) app.key("+");
+  assert.ok(camera.zoom>12*zoom);
+  for(let i=0;i<40;i++) app.key("-");
+  assert.equal(camera.zoom,.35);
+  assert.equal(camera.points,start);
+  assert.ok(nodes.undo.disabled && !app.frames.size);
+  nodes.reset.click();
+  assert.equal(camera.zoom,zoom);
+  assert.equal(camera.scale,scale);
 });
 
 test("a phone pinch zooms without folding, including third-finger handoff and undo",()=>{
