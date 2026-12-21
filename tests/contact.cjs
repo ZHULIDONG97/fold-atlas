@@ -1487,6 +1487,62 @@ function foldedChecker(fixture="checker-contact",initialView=[2.72856,.63729]) {
   return m;
 }
 
+// Keep the actual canvas path order. In this mock the shadow uses the same
+// context, but its single path contains all faces and no individual panel.
+function recordFills(camera) {
+  const ctx=camera.canvas.getContext("2d"), fills=[];
+  let path=[];
+  ctx.beginPath=()=>{path=[];};
+  ctx.moveTo=ctx.lineTo=(x,y)=>path.push([x,y]);
+  ctx.fill=()=>{if(path.length>=3) fills.push({path,fill:ctx.fillStyle});};
+  return fills;
+}
+
+test("tight checker patches use the depth of their overlap on both sides",()=>{
+  const app=studio(), {camera}=app, m=foldedChecker("checker-tight",[.56,.78]);
+  app.activateModel(m);
+  const fills=recordFills(camera);
+  function order(id) {
+    const corners=m.faces[id-1].map(i=>camera.projected[i-1]);
+    const index=fills.findIndex(({path})=>path.length===corners.length &&
+      path.every(([x,y],i)=>x===corners[i][0] && y===corners[i][1]));
+    assert.notEqual(index,-1);
+    return index;
+  }
+  for (const side of [1,-1]) {
+    camera.yaw=.56+(side<0 ? Math.PI : 0);
+    camera.pitch=.78*side;
+    fills.length=0;
+    camera.draw();
+    // These almost coincident patches have the opposite mean depth order.
+    assert.ok(side*(order(138)-order(137))>0);
+    assert.ok(side*(order(42)-order(51))>0);
+  }
+});
+
+test("a dense sheet can split a crossing locally when contact is off",()=>{
+  const {camera}=studio(), fills=recordFills(camera);
+  // Two crossing rectangles above a flat sheet. Each must be the visible
+  // face on one side of the crossing. Only one rectangle needs splitting.
+  const m=models.checker, vertices=m.vertices.slice(), faces=m.faces.slice();
+  for (const slope of [-1,1]) {
+    const i=vertices.length+1;
+    for (const [x,y] of plate) vertices.push([1.5+x,1.5+y,2+slope*x/2]);
+    faces.push([i,i+1,i+2,i+3]);
+  }
+  camera.model={vertices,faces,fixedFace:faces.length};
+  camera.points=vertices;
+  camera.yaw=0;camera.pitch=Math.PI/2;
+  camera.draw();
+  const paper=fills.filter(f=>f.path.length<=4);
+  assert.equal(paper.length,faces.length+1);
+  const [under,middle,over]=paper.slice(-3);
+  assert.equal(under.fill,over.fill);
+  assert.notEqual(under.fill,middle.fill);
+  const xs=over.path.map(p=>p[0]);
+  assert.ok(Math.abs(Math.max(...xs)-Math.min(...xs)-camera.scale)<1e-7);
+});
+
 test("enabling contact after folding preserves the checkerboard's collision diagonals",()=>{
   const m=foldedChecker(), app=studio(), flat=new FoldContact(m,m.vertices);
   app.activateModel(m);

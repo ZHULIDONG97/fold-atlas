@@ -47,42 +47,63 @@ function partitionPanels(pieces, tolerance) {
   return {normal,coplanar,front:partitionPanels(front,tolerance),back:partitionPanels(back,tolerance)};
 }
 
-function panelTree(model,points,radius) {
-  const patches=model.renderPieces || model.faces.map((ids,i)=>({ids,owner:i+1}));
+function panelNormal(p,q,r) {
+  const ax=q[0]-p[0], ay=q[1]-p[1], az=q[2]-p[2];
+  const bx=r[0]-p[0], by=r[1]-p[1], bz=r[2]-p[2];
+  const x=ay*bz-az*by, y=az*bx-ax*bz, z=ax*by-ay*bx;
+  const length=Math.hypot(x,y,z)||1;
+  return [x/length,y/length,z/length];
+}
+
+function panelFill(normal,fixed,eye) {
+  const [x,y,z]=normal;
+  // The dense sheet style lights both sides alike.
+  const facing=eye && x*eye[0]+y*eye[1]+z*eye[2]<0 ? -1 : 1;
+  const light=Math.max(0,Math.min(1,.38+.88*facing*(-.76*x-.36*y+.48*z)));
+  const dark=fixed?[158,111,55]:[48,98,78], bright=fixed?[249,218,154]:[224,236,199];
+  return "rgb("+dark.map((c,k)=>Math.round(c+(bright[k]-c)*light)).join(",")+")";
+}
+
+function renderPatches(model) {
+  return model.renderPieces || model.faces.map((ids,i)=>({ids,owner:i+1}));
+}
+
+function panelTree(model,points,radius,patches=renderPatches(model),eye=null) {
   const pieces=patches.map(({ids,owner,ink})=>{
     const corners=ids.map((id,k)=>({point:points[id-1],outline:ink?ink[k]:true}));
-    const [p,q,r]=corners.map(c=>c.point);
-    const a=q.map((v,k)=>v-p[k]), b=r.map((v,k)=>v-p[k]);
-    const cross=a.map((_,k)=>a[(k+1)%3]*b[(k+2)%3]-a[(k+2)%3]*b[(k+1)%3]);
-    const length=Math.hypot(...cross) || 1, normal=cross.map(v=>v/length);
-    const light=Math.max(0,Math.min(1,.38+.88*(-.76*normal[0]-.36*normal[1]+.48*normal[2])));
-    const fixed=owner===model.fixedFace;
-    const dark=fixed?[158,111,55]:[48,98,78], bright=fixed?[249,218,154]:[224,236,199];
-    const rgb=dark.map((v,k)=>Math.round(v+(bright[k]-v)*light));
-    const panel={origin:p,normal,corners,fill:"rgb("+rgb.join(",")+")",fixed};
-    return {panel,corners};
+    const origin=corners[0].point, normal=panelNormal(origin,corners[1].point,corners[2].point);
+    const fixed=owner===model.fixedFace, fill=panelFill(normal,fixed,eye);
+    return {panel:{origin,normal,corners,fill,fixed},corners};
   });
   return partitionPanels(pieces,radius*1e-9);
 }
 
-function paintPanels(ctx,tree,eye,project) {
+function paintFace(ctx,screen,ink,fill,fixed,dense) {
+  ctx.beginPath(); ctx.moveTo(screen[0][0],screen[0][1]);
+  for (let i=1;i<screen.length;i++) ctx.lineTo(screen[i][0],screen[i][1]);
+  ctx.closePath();ctx.fillStyle=fill;ctx.fill();
+  if (dense) {ctx.lineWidth=.8;ctx.strokeStyle=fill;ctx.stroke();}
+  if (ink) {
+    ctx.beginPath();
+    for (let i=0,j=screen.length-1;i<screen.length;j=i++) {
+      if (!ink[i]) continue;
+      ctx.moveTo(screen[j][0],screen[j][1]);ctx.lineTo(screen[i][0],screen[i][1]);
+    }
+  }
+  ctx.strokeStyle=fixed?"#89683b":dense?"rgba(55,95,75,.55)":"#496a58";
+  if (!dense) ctx.lineWidth=fixed?1.7:1.15;
+  ctx.stroke();
+}
+
+function paintPanels(ctx,tree,eye,project,dense=false) {
   const painted=new Set();
   function paint({panel,corners}) {
     // Lay down the whole face on its first visit. Nearer pieces redraw over
     // intervening surfaces without leaving transparent antialiasing seams.
     if (!painted.has(panel)) {corners=panel.corners;painted.add(panel);}
     const screen=corners.map(c=>project(c.point));
-    ctx.beginPath(); ctx.moveTo(screen[0][0],screen[0][1]);
-    for (let i=1;i<screen.length;i++) ctx.lineTo(screen[i][0],screen[i][1]);
-    ctx.closePath();ctx.fillStyle=panel.fill;ctx.fill();
-    if (corners!==panel.corners || corners.some(c=>!c.outline)) {
-      ctx.beginPath();
-      for (let i=0,j=corners.length-1;i<corners.length;j=i++) {
-        if (!corners[i].outline) continue;
-        ctx.moveTo(screen[j][0],screen[j][1]);ctx.lineTo(screen[i][0],screen[i][1]);
-      }
-    }
-    ctx.strokeStyle=panel.fixed?"#89683b":"#496a58";ctx.lineWidth=panel.fixed?1.7:1.15;ctx.stroke();
+    const ink=dense || corners!==panel.corners || corners.some(c=>!c.outline) ? corners.map(c=>c.outline) : null;
+    paintFace(ctx,screen,ink,panel.fill,panel.fixed,dense);
   }
   function visit(node) {
     if (!node) return;
@@ -95,60 +116,134 @@ function paintPanels(ctx,tree,eye,project) {
   visit(tree);
 }
 
-// Large sheets: a depth-sorted painter's pass replaces the BSP tree. Their triangles are small
-// and nearly never interpenetrate, so centroid order is exact enough and stays interactive.
 const LARGE_MODEL=100;
-function paintSorted(ctx,model,points,eye,project) {
-  if (!model.paintCache) {
-    const flat=new Set();
-    (model.assignments||[]).forEach((kind,e)=>{if (kind==="F") flat.add(model.edges[e].slice().sort((a,b)=>a-b).join());});
-    model.paintCache=model.faces.map(ids=>ids.map((id,k)=>!flat.has([ids[(k+ids.length-1)%ids.length],id].sort((a,b)=>a-b).join())));
-  }
-  const screen=points.map(project), order=model.faces.map((ids,i)=>{
-    let depth=0;for (const id of ids) depth+=screen[id-1][2];
-    return [depth/ids.length,i];
-  }).sort((a,b)=>a[0]-b[0]);
-  ctx.lineWidth=.8;
-  for (const [,i] of order) {
-    const ids=model.faces[i], ink=model.paintCache[i], fixed=i+1===model.fixedFace;
-    const [p,q,r]=ids.map(id=>points[id-1]);
-    const u=q.map((v,k)=>v-p[k]), v=r.map((x,k)=>x-p[k]);
-    const cross=u.map((_,k)=>u[(k+1)%3]*v[(k+2)%3]-u[(k+2)%3]*v[(k+1)%3]);
-    const length=Math.hypot(...cross)||1, normal=cross.map(c=>c/length);
-    // Light both sides of the cloth the same way.
-    const facing=normal[0]*eye[0]+normal[1]*eye[1]+normal[2]*eye[2]<0?-1:1;
-    const light=Math.max(0,Math.min(1,.38+.88*facing*(-.76*normal[0]-.36*normal[1]+.48*normal[2])));
-    const dark=fixed?[158,111,55]:[48,98,78], bright=fixed?[249,218,154]:[224,236,199];
-    const fill="rgb("+dark.map((c,k)=>Math.round(c+(bright[k]-c)*light)).join(",")+")";
-    ctx.beginPath();
-    ids.forEach((id,k)=>{const [x,y]=screen[id-1];if (k) ctx.lineTo(x,y);else ctx.moveTo(x,y);});
-    ctx.closePath();ctx.fillStyle=fill;ctx.fill();ctx.strokeStyle=fill;ctx.stroke();
-    ctx.beginPath();
-    ids.forEach((id,k)=>{
-      if (!ink[k]) return;
-      const a=screen[ids[(k+ids.length-1)%ids.length]-1], b=screen[id-1];
-      ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);
-    });
-    ctx.strokeStyle=fixed?"#89683b":"rgba(55,95,75,.55)";ctx.stroke();
-  }
+function sheetPatches(model) {
+  const flat=new Set(), key=(a,b)=>a<b ? a+","+b : b+","+a;
+  (model.assignments||[]).forEach((kind,e)=>{if (kind==="F") flat.add(key(...model.edges[e]));});
+  return renderPatches(model).map(({ids,owner,ink})=>({ids,owner,ink:ids.map((id,i)=>
+    (!ink || ink[i]) && !flat.has(key(ids[(i+ids.length-1)%ids.length],id)))}));
 }
-// Screen buckets limit the nodes-behind-paper test to nearby triangles.
-function hiddenNodes(view,projected,surfaces) {
-  const size=28, buckets=new Map();
-  surfaces.forEach(face=>{
-    for (let i=1;i<face.length-1;i++) {
-      const tri=[face[0],face[i],face[i+1]], pts=tri.map(id=>projected[id-1]);
-      const x0=Math.floor(Math.min(...pts.map(p=>p[0]))/size), x1=Math.floor(Math.max(...pts.map(p=>p[0]))/size);
-      const y0=Math.floor(Math.min(...pts.map(p=>p[1]))/size), y1=Math.floor(Math.max(...pts.map(p=>p[1]))/size);
-      for (let x=x0;x<=x1;x++) for (let y=y0;y<=y1;y++) {
-        const key=x+","+y;
-        if (!buckets.has(key)) buckets.set(key,[]);
-        buckets.get(key).push(tri);
+
+// A planar patch has affine depth in an orthographic view. Keep its screen
+// bounds for the sweep and its depth gradient for the actual overlap.
+function screenPatch(patch,projected) {
+  const screen=patch.ids.map(i=>projected[i-1]);
+  let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity,depth=0;
+  for (const p of screen) {
+    left=Math.min(left,p[0]);right=Math.max(right,p[0]);
+    top=Math.min(top,p[1]);bottom=Math.max(bottom,p[1]);depth+=p[2];
+  }
+  // Convex drawing patches start with a non-collinear triangle.
+  const [p,q,r]=screen;
+  const ux=q[0]-p[0],uy=q[1]-p[1],uz=q[2]-p[2];
+  const vx=r[0]-p[0],vy=r[1]-p[1],vz=r[2]-p[2];
+  const det=ux*vy-uy*vx, side=Math.sign(det);
+  const dx=det ? (uz*vy-uy*vz)/det : 0, dy=det ? (ux*vz-uz*vx)/det : 0;
+  return {patch,screen,left,right,top,bottom,depth:depth/screen.length,side,dx,dy,behind:[],visit:0,low:0,active:false};
+}
+
+// Clip one convex projection by the other. The extremes of the difference
+// in depth occur at vertices of the clipped polygon. Ignore shared outlines.
+function linkOverlap(a,b,src,dst,tol) {
+  if (!a.side || !b.side || a.patch.owner===b.patch.owner) return;
+  let count=0;
+  for (const p of a.screen) {src[count++]=p[0];src[count++]=p[1];}
+  let start=b.screen[b.screen.length-1];
+  for (const end of b.screen) {
+    const dx=(end[0]-start[0])*b.side,dy=(end[1]-start[1])*b.side;
+    let x=src[count-2],y=src[count-1],d=dx*(y-start[1])-dy*(x-start[0]),n=0;
+    for (let i=0;i<count;i+=2) {
+      const u=src[i],v=src[i+1],e=dx*(v-start[1])-dy*(u-start[0]);
+      if (d*e<0) {
+        const t=d/(d-e);
+        dst[n++]=x+t*(u-x);dst[n++]=y+t*(v-y);
+      }
+      if (e>=0) {dst[n++]=u;dst[n++]=v;}
+      x=u;y=v;d=e;
+    }
+    if (n<6) return;
+    const temp=src;src=dst;dst=temp;count=n;start=end;
+  }
+  let area=0,lo=Infinity,hi=-Infinity;
+  const p=a.screen[0],q=b.screen[0];
+  for (let i=0;i<count;i+=2) {
+    const x=src[i],y=src[i+1];
+    if (i>=4) area+=(src[i-2]-src[0])*(y-src[1])-(src[i-1]-src[1])*(x-src[0]);
+    const za=p[2]+a.dx*(x-p[0])+a.dy*(y-p[1]);
+    const zb=q[2]+b.dx*(x-q[0])+b.dy*(y-q[1]);
+    lo=Math.min(lo,za-zb);hi=Math.max(hi,za-zb);
+  }
+  if (Math.abs(area)<1e-8) return; // Twice the area in CSS pixels squared.
+  if (hi>tol) a.behind.push(b);
+  if (lo<-tol) b.behind.push(a);
+}
+
+function paintSorted(ctx,model,points,eye,project,faces,radius) {
+  // Clip only pairs whose screen bounds overlap. The two scratch buffers
+  // alternate at every clip edge and are reused for the entire frame.
+  const src=[],dst=[],tol=radius*1e-9;
+  for (let i=0;i<faces.length;i++) {
+    const a=faces[i];
+    for (let j=i+1;j<faces.length && faces[j].left<a.right;j++) {
+      const b=faces[j];
+      if (a.top<b.bottom && b.top<a.bottom) linkOverlap(a,b,src,dst,tol);
+    }
+  }
+
+  // Visit farther patches first. Tarjan's algorithm emits each strongly
+  // connected component after its dependencies. Only cyclic groups need
+  // BSP splitting, including pairs that cross within their overlap.
+  const stack=[];
+  let number=0;
+  function visit(face) {
+    const base=stack.length;
+    face.low=face.visit=++number;
+    stack.push(face);face.active=true;
+    for (const other of face.behind) {
+      if (!other.visit) {
+        visit(other);
+        face.low=Math.min(face.low,other.low);
+      } else if (other.active) face.low=Math.min(face.low,other.visit);
+    }
+    if (face.low!==face.visit) return;
+    if (stack.length===base+1) {
+      stack.pop();face.active=false;
+      const {ids,ink,owner}=face.patch, fixed=owner===model.fixedFace;
+      const normal=panelNormal(points[ids[0]-1],points[ids[1]-1],points[ids[2]-1]);
+      paintFace(ctx,face.screen,ink,panelFill(normal,fixed,eye),fixed,true);
+    } else {
+      const cycle=stack.splice(base);
+      for (const item of cycle) item.active=false;
+      const tree=panelTree(model,points,radius,cycle.map(f=>f.patch),eye);
+      paintPanels(ctx,tree,eye,project,true);
+    }
+  }
+  // Mean depth only breaks ties between patches with no occlusion constraint.
+  faces.sort((a,b)=>a.depth-b.depth);
+  for (const face of faces) if (!face.visit) visit(face);
+}
+
+// Reuse the horizontal sweep for picking. The halo includes the small
+// barycentric tolerance used by behindTriangle at projected boundaries.
+function visibleNodes(view,projected,faces) {
+  const order=projected.map((_,i)=>i).sort((i,j)=>projected[i][0]-projected[j][0]);
+  const visible=new Array(order.length).fill(true);
+  let pad=0, first=0;
+  for (const f of faces) pad=Math.max(pad,f.right-f.left,f.bottom-f.top);
+  pad*=2e-7;
+  for (const f of faces) {
+    while (first<order.length && projected[order[first]][0]<f.left-pad) first++;
+    for (let j=first;j<order.length;j++) {
+      const i=order[j], p=projected[i];
+      if (p[0]>f.right+pad) break;
+      if (!visible[i] || p[1]<f.top-pad || p[1]>f.bottom+pad || f.patch.ids.includes(i+1)) continue;
+      const polygon=f.screen;
+      for (let k=2;k<polygon.length;k++) {
+        if (view.behindTriangle(p,polygon[0],polygon[k-1],polygon[k])) {visible[i]=false;break;}
       }
     }
-  });
-  return projected.map((p,index)=>!(buckets.get(Math.floor(p[0]/size)+","+Math.floor(p[1]/size))||[]).some(tri=>
-    !tri.includes(index+1) && view.behindTriangle(p,...tri.map(id=>projected[id-1]))));
+  }
+  return visible;
 }
 
 class FoldView {
@@ -253,23 +348,27 @@ class FoldView {
     sctx.fill();
     ctx.drawImage(off,0,0,sw*q,sh*q); ctx.lineJoin="round";
     const large=model.faces.length>LARGE_MODEL, eye=[-cp*sy,-cp*cy,sp];
-    if (large) paintSorted(ctx,model,points,eye,project);
-    else {
+    if (large) {
+      const patches=model.paintCache ??= sheetPatches(model);
+      const faces=patches.map(p=>screenPatch(p,projected)).sort((a,b)=>a.left-b.left);
+      this.visible=visibleNodes(this,projected,faces);
+      paintSorted(ctx,model,points,eye,project,faces,radius);
+    } else {
       if (this.treePoints!==points || this.treeModel!==model) {
         this.tree=panelTree(model,points,radius);
         this.treePoints=points;this.treeModel=model;
       }
       paintPanels(ctx,this.tree,eye,project);
+      const surfaces=model.renderPieces ? model.renderPieces.map(piece=>piece.ids) : model.faces;
+      this.visible = projected.map((p,index) => !surfaces.some(face => {
+        if (face.includes(index+1)) return false;
+        const a = projected[face[0]-1];
+        for (let i=1; i<face.length-1; i++) {
+          if (this.behindTriangle(p,a,projected[face[i]-1],projected[face[i+1]-1])) return true;
+        }
+        return false;
+      }));
     }
-    const surfaces=model.renderPieces ? model.renderPieces.map(piece=>piece.ids) : model.faces;
-    this.visible = large ? hiddenNodes(this,projected,surfaces) : projected.map((p,index) => !surfaces.some(face => {
-      if (face.includes(index+1)) return false;
-      const a = projected[face[0]-1];
-      for (let i=1; i<face.length-1; i++) {
-        if (this.behindTriangle(p,a,projected[face[i]-1],projected[face[i+1]-1])) return true;
-      }
-      return false;
-    }));
     // Dense stacks have several visible tips within one marker width.
     // Paint the indicated tip last, without changing the hit test.
     const top=model.stackTip && (this.selected || this.hovered || model.stackTip);
