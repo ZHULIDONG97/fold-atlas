@@ -57,9 +57,14 @@ function panelNormal(p,q,r) {
 
 function panelFill(normal,fixed,eye) {
   const [x,y,z]=normal;
-  // The dense sheet style lights both sides alike.
-  const facing=eye && x*eye[0]+y*eye[1]+z*eye[2]<0 ? -1 : 1;
-  const light=Math.max(0,Math.min(1,.38+.88*facing*(-.76*x-.36*y+.48*z)));
+  const facing=x*eye[0]+y*eye[1]+z*eye[2]<0 ? -1 : 1;
+  const up=facing*z;
+  // Retain the lateral key on both sides. A weaker light from below
+  // keeps downward-facing panels distinct from the crease ink.
+  const key=facing*(-.76*x-.36*y)+(up>=0 ? .48*up : -.26*up);
+  // Compress shadows and highlights smoothly so tilted neighbours
+  // still have different shades near either end of the palette.
+  const light=.5+.86*key/(1+(key<0 ? 2.25 : .76)*Math.abs(key));
   const dark=fixed?[158,111,55]:[48,98,78], bright=fixed?[249,218,154]:[224,236,199];
   return "rgb("+dark.map((c,k)=>Math.round(c+(bright[k]-c)*light)).join(",")+")";
 }
@@ -68,12 +73,12 @@ function renderPatches(model) {
   return model.renderPieces || model.faces.map((ids,i)=>({ids,owner:i+1}));
 }
 
-function panelTree(model,points,radius,patches=renderPatches(model),eye=null) {
+function panelTree(model,points,radius,patches=renderPatches(model)) {
   const pieces=patches.map(({ids,owner,ink})=>{
     const corners=ids.map((id,k)=>({point:points[id-1],outline:ink?ink[k]:true}));
     const origin=corners[0].point, normal=panelNormal(origin,corners[1].point,corners[2].point);
-    const fixed=owner===model.fixedFace, fill=panelFill(normal,fixed,eye);
-    return {panel:{origin,normal,corners,fill,fixed},corners};
+    const fixed=owner===model.fixedFace;
+    return {panel:{origin,normal,corners,fixed},corners};
   });
   return partitionPanels(pieces,radius*1e-9);
 }
@@ -96,14 +101,21 @@ function paintFace(ctx,screen,ink,fill,fixed,dense) {
 }
 
 function paintPanels(ctx,tree,eye,project,dense=false) {
-  const painted=new Set();
+  // Geometry can persist across camera rotations. Shade the visible side
+  // once per panel for this draw, including all its clipped pieces.
+  const painted=new Map();
   function paint({panel,corners}) {
     // Lay down the whole face on its first visit. Nearer pieces redraw over
     // intervening surfaces without leaving transparent antialiasing seams.
-    if (!painted.has(panel)) {corners=panel.corners;painted.add(panel);}
+    let fill=painted.get(panel);
+    if (!fill) {
+      corners=panel.corners;
+      fill=panelFill(panel.normal,panel.fixed,eye);
+      painted.set(panel,fill);
+    }
     const screen=corners.map(c=>project(c.point));
     const ink=dense || corners!==panel.corners || corners.some(c=>!c.outline) ? corners.map(c=>c.outline) : null;
-    paintFace(ctx,screen,ink,panel.fill,panel.fixed,dense);
+    paintFace(ctx,screen,ink,fill,panel.fixed,dense);
   }
   function visit(node) {
     if (!node) return;
@@ -214,7 +226,7 @@ function paintSorted(ctx,model,points,eye,project,faces,radius) {
     } else {
       const cycle=stack.splice(base);
       for (const item of cycle) item.active=false;
-      const tree=panelTree(model,points,radius,cycle.map(f=>f.patch),eye);
+      const tree=panelTree(model,points,radius,cycle.map(f=>f.patch));
       paintPanels(ctx,tree,eye,project,true);
     }
   }

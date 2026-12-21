@@ -1498,6 +1498,29 @@ function recordFills(camera) {
   return fills;
 }
 
+test("underside lighting keeps the crease pattern and fixed panel legible on rotation",()=>{
+  const app=studio(), {camera}=app, fills=recordFills(camera);
+  const drawing=C.build({outline:[[0,0],[2,0],[2,1],[0,1]],creases:[[[1,0],[1,1]]]});
+  function colors(pitch) {
+    camera.pitch=pitch;
+    fills.length=0;
+    camera.draw();
+    const rgb=fills.filter(p=>p.fill.startsWith("rgb(")).map(p=>p.fill.match(/\d+/g).map(Number));
+    const paper=rgb.find(([r,g])=>r<g), gold=rgb.find(([r,g])=>r>g);
+    assert.ok(paper && gold);
+    return {paper,gold};
+  }
+  for (const model of [models.checker,drawing]) {
+    app.activateModel(model);
+    const top=colors(.9), bottom=colors(-.9);
+    // The same geometry is reused. The underside should be a little
+    // darker than the top while staying well above the dark outlines.
+    assert.ok(bottom.paper[1]>=165 && bottom.gold[1]>=155);
+    assert.ok(top.paper[1]>bottom.paper[1] && top.paper[1]-bottom.paper[1]<35);
+    assert.deepEqual(colors(.9),top);
+  }
+});
+
 test("tight checker patches use the depth of their overlap on both sides",()=>{
   const app=studio(), {camera}=app, m=foldedChecker("checker-tight",[.56,.78]);
   app.activateModel(m);
