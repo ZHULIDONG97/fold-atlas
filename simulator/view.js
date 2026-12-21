@@ -55,18 +55,47 @@ function panelNormal(p,q,r) {
   return [x/length,y/length,z/length];
 }
 
+// A single distant light in model space. Its azimuth lies between the grid
+// and diagonal creases, so neither family is parallel to the light.
+const paperLight=(()=>{
+  const x=-1.12, y=-.47, z=1, d=Math.hypot(x,y,z);
+  return {x:x/d,y:y/d,z:z/d};
+})();
+
 function panelFill(normal,fixed,eye) {
-  const [x,y,z]=normal;
-  const facing=x*eye[0]+y*eye[1]+z*eye[2]<0 ? -1 : 1;
-  const up=facing*z;
-  // Retain the lateral key on both sides. A weaker light from below
-  // keeps downward-facing panels distinct from the crease ink.
-  const key=facing*(-.76*x-.36*y)+(up>=0 ? .48*up : -.26*up);
-  // Compress shadows and highlights smoothly so tilted neighbours
-  // still have different shades near either end of the palette.
-  const light=.5+.86*key/(1+(key<0 ? 2.25 : .76)*Math.abs(key));
+  const [x,y,z]=normal, l=paperLight;
+  const view=x*eye[0]+y*eye[1]+z*eye[2];
+  const incidence=(x*l.x+y*l.y+z*l.z)*(view<0?-1:1);
+  // Matte paper reflects diffuse light and transmits a weaker share from
+  // behind. Only the lit side catches the broad, view-dependent reflection.
+  const diffuse=Math.max(incidence,-.53*incidence);
+  const reflected=2*incidence*Math.abs(view)-(l.x*eye[0]+l.y*eye[1]+l.z*eye[2]);
+  const sheen=incidence>0 && reflected>0 ? reflected**8 : 0;
+  const light=Math.min(1,.35+.68*diffuse+.12*sheen);
   const dark=fixed?[158,111,55]:[48,98,78], bright=fixed?[249,218,154]:[224,236,199];
   return "rgb("+dark.map((c,k)=>Math.round(c+(bright[k]-c)*light)).join(",")+")";
+}
+
+// Put every silhouette into one path with the same winding. A face that
+// turns over must not punch a hole in another face's shadow.
+function groundShadow(ctx,faces,shadow) {
+  ctx.beginPath();
+  for (const ids of faces) {
+    const n=ids.length, first=shadow[ids[0]-1];
+    let area=0, prev=shadow[ids[n-1]-1];
+    for (const id of ids) {
+      const p=shadow[id-1];
+      area+=prev[0]*p[1]-prev[1]*p[0];
+      prev=p;
+    }
+    ctx.moveTo(first[0],first[1]);
+    for (let i=1;i<n;i++) {
+      const p=shadow[ids[area<0 ? n-i : i]-1];
+      ctx.lineTo(p[0],p[1]);
+    }
+    ctx.closePath();
+  }
+  ctx.fill();
 }
 
 function renderPatches(model) {
@@ -351,19 +380,27 @@ class FoldView {
       if (stroke) {ctx.strokeStyle=stroke;ctx.lineWidth=1.8;ctx.stroke();}
     };
     const projected = points.map(project); this.projected = projected;
-    const ground = Math.min(...points.map(p => p[2]))-.12;
-    const shadow = points.map(([x,y,z]) => project([x+.13*(z-ground),y-.1*(z-ground),ground]));
-    // Blur the soft shadow on a quarter-size canvas: a full-resolution canvas filter costs
-    // over 100 ms a frame on high-DPI screens, which froze dragging together with the cursor line.
-    const q=4, sw=Math.ceil(w/q), sh=Math.ceil(h/q);
-    const off=this.shadowCanvas||(this.shadowCanvas=document.createElement("canvas"));
-    if (off.width!==sw || off.height!==sh) {off.width=sw;off.height=sh;}
-    const sctx=off.getContext("2d");
-    sctx.setTransform(1,0,0,1,0,0);sctx.clearRect(0,0,sw,sh);
-    sctx.setTransform(1/q,0,0,1/q,0,0);sctx.filter="blur("+(7/q)+"px)";sctx.fillStyle="rgba(52,77,55,.10)";sctx.beginPath();
-    for (const face of model.faces) face.forEach((id,k)=>{const [x,y]=shadow[id-1];if(k) sctx.lineTo(x,y);else sctx.moveTo(x,y);}),sctx.closePath();
-    sctx.fill();
-    ctx.drawImage(off,0,0,sw*q,sh*q); ctx.lineJoin="round";
+    // A parallel projection shares one screen displacement per unit of
+    // height. The floor fades at grazing angles and is hidden from below.
+    if (sp>0) {
+      const ground=Math.min(...points.map(p=>p[2]))-.05*radius;
+      const l=paperLight, [dx,dy]=orient(l.x/l.z,l.y/l.z,1);
+      const shadow=points.map((p,i)=>{
+        const height=(p[2]-ground)*scale, q=projected[i];
+        return [q[0]-dx*height,q[1]-dy*height];
+      });
+      // Keep the single quarter-resolution blur even on high-DPI screens.
+      const q=4, sw=Math.ceil(w/q), sh=Math.ceil(h/q);
+      const off=this.shadowCanvas||(this.shadowCanvas=document.createElement("canvas"));
+      if (off.width!==sw || off.height!==sh) {off.width=sw;off.height=sh;}
+      const sctx=off.getContext("2d");
+      sctx.setTransform(1,0,0,1,0,0);sctx.clearRect(0,0,sw,sh);
+      sctx.setTransform(1/q,0,0,1/q,0,0);sctx.filter="blur("+(7/q)+"px)";
+      sctx.fillStyle="rgba(52,77,55,"+Math.min(.10,sp*.4)+")";
+      groundShadow(sctx,model.faces,shadow);
+      ctx.drawImage(off,0,0,sw*q,sh*q);
+    }
+    ctx.lineJoin="round";
     const large=model.faces.length>LARGE_MODEL, eye=[-cp*sy,-cp*cy,sp];
     if (large) {
       const patches=model.paintCache ??= sheetPatches(model);

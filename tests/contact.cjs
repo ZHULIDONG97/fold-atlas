@@ -1508,6 +1508,61 @@ function recordFills(camera) {
   return fills;
 }
 
+test("one oblique light distinguishes opposite turns without shading a flat crease",()=>{
+  const {camera}=studio(), fills=recordFills(camera);
+  // Looking straight down gives the same projected outline for +a and -a.
+  // No crease assignments are present. The moving panel's shading must
+  // therefore come from the current geometry alone.
+  const vertices=[[-1,-1,0],[0,-1,0],[0,1,0],[-1,1,0],[1,-1,0],[1,1,0]];
+  camera.model={vertices,faces:[[1,2,3,4],[2,5,6,3]],fixedNode:1,viewCenter:[0,0,0]};
+  camera.yaw=.4;camera.pitch=Math.PI/2;
+  function draw(axis,angle) {
+    const c=Math.cos(axis),s=Math.sin(axis);
+    camera.points=vertices.map(([x,y])=>{
+      const u=x>0 ? Math.cos(angle) : x;
+      return [c*u-s*y,s*u+c*y,x>0?Math.sin(angle):0];
+    });
+    fills.length=0;camera.draw();
+    const color=id=>{
+      const [x,y]=camera.projected[id-1];
+      const panel=fills.find(p=>p.path.length===4 && p.path.some(([u,v])=>x===u && y===v));
+      return panel.fill.match(/\d+/g).map(Number);
+    };
+    return [color(1),color(5)];
+  }
+  for(const axis of [0,Math.PI/4,Math.PI/2,-Math.PI/4]) {
+    const [base,flat]=draw(axis,0);
+    assert.deepEqual(base,flat);
+    for(const angle of [8,30,60,110,150,172]) {
+      const [a,up]=draw(axis,rad(angle)), [b,down]=draw(axis,-rad(angle));
+      assert.deepEqual(a,base);
+      assert.deepEqual(b,base);
+      assert.ok(Math.abs(up[1]-down[1])>=4,axis+" at "+angle);
+    }
+  }
+});
+
+test("turned-over faces share a single ground silhouette and cast no shadow below",()=>{
+  const {camera}=studio(), fills=recordFills(camera);
+  const lower=[[-1,-1,0],[1,-1,0],[0,1,0]];
+  const vertices=lower.concat(shift(lower,0,0,.2));
+  camera.model={vertices,faces:[[1,2,3],[4,6,5]],fixedNode:1,viewCenter:[0,0,0]};
+  camera.points=vertices;camera.yaw=0;camera.pitch=Math.PI/2;
+  const shadows=()=>fills.filter(p=>p.fill.startsWith("rgba("));
+  camera.draw();
+  assert.equal(shadows().length,1);
+  const {path}=shadows()[0];
+  assert.equal(path.length,6);
+  const area=([a,b,c])=>(b[0]-a[0])*(c[1]-a[1])-(c[0]-a[0])*(b[1]-a[1]);
+  assert.ok(area(path)*area(path.slice(3))>0);
+  // A higher copy of the triangle casts a longer shadow in the same direction.
+  const [x,y]=camera.projected[0];
+  assert.ok(path[3][0]>path[0][0] && path[0][0]>x);
+  assert.ok(path[3][1]<path[0][1] && path[0][1]<y);
+  camera.pitch=-.9;fills.length=0;camera.draw();
+  assert.equal(shadows().length,0);
+});
+
 test("underside lighting keeps the crease pattern and fixed panel legible on rotation",()=>{
   const app=studio(), {camera}=app, fills=recordFills(camera);
   const drawing=C.build({outline:[[0,0],[2,0],[2,1],[0,1]],creases:[[[1,0],[1,1]]]});
