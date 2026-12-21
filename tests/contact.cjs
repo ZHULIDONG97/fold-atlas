@@ -284,6 +284,62 @@ function contactStudio() {
   return app;
 }
 
+test("near-flat Miura and square twist retain their folding direction with contact off",()=>{
+  const app=studio(), {nodes,camera}=app;
+  nodes["research-toggle"].click();
+  for (const [key,flat] of [["miura",6],["squaretwist",4]]) {
+    const m=S.toMasters(models[key]);
+    app.activateModel({...m,initialBeta:new Float64Array(3*m.free)});
+    assert.equal(app.guard(),null);
+    const value=()=>nodes["mobility-value"].textContent;
+    assert.equal(value(),String(flat),key);
+    const [x,y]=camera.projected[0];
+    app.correctToward(1,[x,y+2]);
+    const error=S.edgeError(m,camera.points);
+    assert.ok(error>1e-6 && error<1e-4,key);
+    assert.equal(nodes["rigidity-value"].textContent,error.toExponential(2),key);
+    assert.equal(value(),"1",key);
+    nodes.undo.click();
+    assert.equal(value(),String(flat),key);
+  }
+});
+
+test("research mode follows only displayed poses, across drags, undo, drawing and reset",()=>{
+  const data=new Map(), storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const app=studio(storage), {nodes,camera}=app;
+  const toggle=nodes["research-toggle"], panel=nodes["research-panel"];
+  const values=()=>[nodes["mobility-value"].textContent,nodes["rigidity-value"].textContent];
+  assert.ok(panel.hidden);
+  nodes.model.change("checker");
+  toggle.click();
+  assert.equal(panel.hidden,false);
+  assert.deepEqual(values(),["94","0"]);
+  const [x,y]=camera.projected[24];
+  app.correctToward(25,[x+12,y-32]);
+  const error=S.edgeError(camera.model,camera.points);
+  assert.ok(error>0);
+  assert.equal(values()[1],error.toExponential(2));
+  assert.ok(Number(values()[0])<94);
+  nodes.undo.click();
+  assert.deepEqual(values(),["94","0"]);
+  nodes.model.change("custom");
+  assert.ok(panel.hidden && toggle.hidden);
+  nodes.model.change("tray");
+  assert.equal(panel.hidden,false);
+  assert.equal(values()[0],"4");
+  nodes.reset.click();
+  nodes.language.click();
+  assert.equal(nodes["mobility-label"].textContent,"Instantaneous DOF");
+  assert.equal(nodes["rigidity-label"].textContent,"Rigidity error");
+  assert.equal(studio(storage).nodes["research-panel"].hidden,false);
+  toggle.click();
+  const last=values();
+  nodes.model.change("stack");
+  assert.ok(panel.hidden);
+  assert.deepEqual(values(),last);
+  assert.ok(studio(storage).nodes["research-panel"].hidden);
+});
+
 test("drawings select sweep deduplication by vertex count on activation and contact toggle",()=>{
   const app=contactStudio(), outline=[[0,0],[9,0],[9,5],[0,5]], creases=[];
   for (let i=1;i<9;i++) creases.push([[i,0],[i,5]]);
@@ -1497,8 +1553,8 @@ function foldedChecker(fixture="checker-contact",initialView=[2.72856,.63729]) {
   return m;
 }
 
-// Keep the actual canvas path order. In this mock the shadow uses the same
-// context, but its single path contains all faces and no individual panel.
+// Keep canvas path order. This mock records the offscreen floor shadow
+// on the same context as the paper and its local shadow masks.
 function recordFills(camera) {
   const ctx=camera.canvas.getContext("2d"), fills=[];
   let path=[];
@@ -1507,6 +1563,123 @@ function recordFills(camera) {
   ctx.fill=()=>{if(path.length>=3) fills.push({path,fill:ctx.fillStyle});};
   return fills;
 }
+
+// Use the light's horizontal footprint as a fixture so the expected
+// occluded fraction is independent of how the user views the paper.
+const shadowApi=new Function(read("view.js")+"\nreturn {panelShadows,lightTopology,sheetPatches};")();
+function projectedQuad(x0,x1,height) {
+  return [[x0,0],[x1,0],[x1,1],[x0,1]].map(([x,y])=>{
+    const z=typeof height==="function"?height(x):height;
+    return [x-1.12*z,y-.47*z,z];
+  });
+}
+function litFraction(mask) {
+  if (mask===true) return 0;
+  if (!mask) return 1;
+  let area=0;
+  for (const poly of mask) {
+    for (let i=0,j=poly.length-2;i<poly.length;j=i,i+=2) area+=poly[j]*poly[i+1]-poly[j+1]*poly[i];
+  }
+  return area/2;
+}
+function illumination(...faces) {
+  const patches=faces.map((_,i)=>({ids:[1,2,3,4].map(id=>4*i+id),owner:i+1}));
+  const masks=shadowApi.panelShadows(patches,faces.flat(),2);
+  return patches.map(p=>litFraction(masks.get(p)));
+}
+test("light-space overlap shades the lower face once even under multiple overlapping casters",()=>{
+  const base=projectedQuad(0,1,0),upper=projectedQuad(0,.45,.3),top=projectedQuad(.25,.75,.6);
+  const [a,b,c]=illumination(base,upper,top);
+  assert.ok(Math.abs(a-.25)<1e-10);
+  assert.ok(Math.abs(b-.25/.45)<1e-10);
+  assert.equal(c,1);
+  const flipped=illumination(top.slice().reverse(),base.slice().reverse(),upper);
+  assert.ok(Math.abs(flipped[1]-.25)<1e-10);
+  assert.deepEqual(illumination(base,projectedQuad(0,1,1)),[0,1]);
+});
+
+test("coincident sheets, a shared border and a light-parallel caster have no false shadows",()=>{
+  const base=projectedQuad(0,1,0);
+  assert.deepEqual(illumination(base,projectedQuad(0,1,1e-12)),[1,1]);
+  assert.deepEqual(illumination(base,projectedQuad(1,2,1)),[1,1]);
+  assert.deepEqual(illumination(base,projectedQuad(.5,.5,1)),[1,1]);
+  const patches=[{ids:[1,2,3,4],owner:1},{ids:[5,6,7,8],owner:1}];
+  assert.equal(shadowApi.panelShadows(patches,[...base,...projectedQuad(0,1,.5)],2).size,0);
+});
+
+test("crossing panels exchange the lit side at the intersection if contact is off",()=>{
+  const both=illumination(projectedQuad(0,1,0),projectedQuad(0,1,x=>x-.5));
+  for (const v of both) assert.ok(Math.abs(v-.5)<1e-10);
+});
+
+test("a pose keeps its light cache across camera motion, but a replacement pose invalidates it",()=>{
+  const app=contactStudio(),cam=app.camera;
+  app.nodes.model.change("stack");
+  const g=app.guard(),pose=cam.points,first=cam.masks;
+  assert.ok(first.size>0);
+  cam.yaw+=1.3;cam.pitch=-.7;cam.zoom*=1.5;cam.draw();
+  assert.equal(cam.masks,first);
+  const projected=cam.projected,visible=cam.visible;
+  app.nodes["research-toggle"].click();cam.draw();
+  assert.equal(app.nodes["research-panel"].hidden,false);
+  assert.equal(cam.masks,first);
+  assert.equal(app.guard(),g);assert.equal(cam.points,pose);
+  assert.deepEqual(cam.projected,projected);assert.deepEqual(cam.visible,visible);
+  cam.points=pose.map(p=>p.slice());cam.draw();
+  assert.notEqual(cam.masks,first);assert.deepEqual(cam.masks,first);
+  assert.deepEqual(cam.projected,projected);assert.deepEqual(cam.visible,visible);
+  app.nodes.model.change("checker");assert.equal(cam.masks.size,0);
+  assert.equal(cam.topology.loops.length,1);
+});
+
+test("a user-built folded flap casts a partial shadow and opening it removes the shadow",()=>{
+  const m=C.build({outline:[[1,.76],[-1,.76],[-1,-.76],[1,-.76]],creases:[[[0,-.76],[0,.76]]]});
+  const app=studio();app.activateModel(m);
+  const cam=app.camera;
+  assert.equal(cam.masks.size,0);
+  cam.points=m.vertices.map(([x,y,z])=>x<0?[x*.5,y,-x*Math.sqrt(.75)]:[x,y,z]);
+  const fills=recordFills(cam);
+  cam.draw();assert.ok(cam.masks.size>0);
+  assert.ok(fills.some(p=>p.fill.startsWith("#") && p.path.length>4));
+  for (const p of cam.masks.keys()) assert.equal(p.owner,m.fixedFace);
+  cam.points=m.vertices;cam.draw();assert.equal(cam.masks.size,0);
+});
+
+test("an oriented outline keeps duplicate fold edges, disconnected pieces and holes",()=>{
+  const patches=[],points=[];
+  function grid(shift,z) {
+    const first=points.length+1;
+    for (let j=0;j<4;j++) for(let i=0;i<4;i++) points.push([i+shift-1.12*z,j-.47*z,z]);
+    for(let j=0;j<3;j++) for(let i=0;i<3;i++) {
+      if(i===1 && j===1)continue;
+      const p=first+4*j+i;patches.push({ids:[p,p+1,p+5,p+4],owner:patches.length+1});
+    }
+  }
+  grid(0,0);grid(0,1);
+  const topology=shadowApi.lightTopology(patches);
+  const masks=shadowApi.panelShadows(patches,points,4,topology);
+  assert.equal(topology.loops.length,4);
+  assert.equal(masks.size,8);
+  for(const mask of masks.values()) assert.equal(mask,true);
+  const flap=[{ids:[1,2,3,4],owner:1},{ids:[2,5,6,3],owner:2}];
+  const folded=shadowApi.lightTopology(flap);
+  const upper=projectedQuad(0,1,.5);
+  const pts=[...projectedQuad(0,1,0),upper[0],upper[3]];
+  const overlap=shadowApi.panelShadows(flap,pts,2,folded);
+  assert.equal(overlap.get(flap[0]),true);
+  assert.equal(folded.loops.flat().length,8);
+});
+
+test("the outline shortcut and a full light sweep agree on both folded checker fixtures",()=>{
+  for (const name of ["checker-contact","checker-tight"]) {
+    const model=foldedChecker(name);
+    const patches=shadowApi.sheetPatches(model),points=S.coordinates(model,model.initialBeta);
+    const reference=shadowApi.panelShadows(patches,points,12);
+    const cached=shadowApi.panelShadows(patches,points,12,shadowApi.lightTopology(patches));
+    assert.ok(reference.size>0);
+    assert.deepEqual(cached,reference);
+  }
+});
 
 test("one oblique light distinguishes opposite turns without shading a flat crease",()=>{
   const {camera}=studio(), fills=recordFills(camera);
@@ -1622,7 +1795,8 @@ test("a dense sheet can split a crossing locally when contact is off",()=>{
   camera.points=vertices;
   camera.yaw=0;camera.pitch=Math.PI/2;
   camera.draw();
-  const paper=fills.filter(f=>f.path.length<=4);
+  // Ignore the separate translucent shadow fills when checking paper order.
+  const paper=fills.filter(f=>f.path.length<=4 && f.fill.startsWith("rgb("));
   assert.equal(paper.length,faces.length+1);
   const [under,middle,over]=paper.slice(-3);
   assert.equal(under.fill,over.fill);

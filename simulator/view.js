@@ -62,7 +62,7 @@ const paperLight=(()=>{
   return {x:x/d,y:y/d,z:z/d};
 })();
 
-function panelFill(normal,fixed,eye) {
+function panelFill(normal,fixed,eye,covered) {
   const [x,y,z]=normal, l=paperLight;
   const view=x*eye[0]+y*eye[1]+z*eye[2];
   const incidence=(x*l.x+y*l.y+z*l.z)*(view<0?-1:1);
@@ -71,7 +71,8 @@ function panelFill(normal,fixed,eye) {
   const diffuse=Math.max(incidence,-.53*incidence);
   const reflected=2*incidence*Math.abs(view)-(l.x*eye[0]+l.y*eye[1]+l.z*eye[2]);
   const sheen=incidence>0 && reflected>0 ? reflected**8 : 0;
-  const light=Math.min(1,.35+.68*diffuse+.12*sheen);
+  let light=Math.min(1,.35+.68*diffuse+.12*sheen);
+  if (covered) light=.35+.38*(light-.35);
   const dark=fixed?[158,111,55]:[48,98,78], bright=fixed?[249,218,154]:[224,236,199];
   return "rgb("+dark.map((c,k)=>Math.round(c+(bright[k]-c)*light)).join(",")+")";
 }
@@ -103,24 +104,26 @@ function renderPatches(model) {
 }
 
 function panelTree(model,points,radius,patches=renderPatches(model)) {
-  const pieces=patches.map(({ids,owner,ink})=>{
+  const pieces=patches.map(patch=>{
+    const {ids,owner,ink}=patch;
     const corners=ids.map((id,k)=>({point:points[id-1],outline:ink?ink[k]:true}));
     const origin=corners[0].point, normal=panelNormal(origin,corners[1].point,corners[2].point);
     const fixed=owner===model.fixedFace;
-    return {panel:{origin,normal,corners,fixed},corners};
+    return {panel:{origin,normal,corners,fixed,patch},corners};
   });
   return partitionPanels(pieces,radius*1e-9);
 }
 
-function paintFace(ctx,screen,ink,fill,fixed,dense) {
+function paintFace(ctx,screen,ink,fill,fixed,dense,mask,whole) {
   ctx.beginPath(); ctx.moveTo(screen[0][0],screen[0][1]);
   for (let i=1;i<screen.length;i++) ctx.lineTo(screen[i][0],screen[i][1]);
   ctx.closePath();ctx.fillStyle=fill;ctx.fill();
   if (dense) {ctx.lineWidth=.8;ctx.strokeStyle=fill;ctx.stroke();}
-  if (ink) {
+  if (mask && mask!==true) paintMask(ctx,mask,screen,fixed,whole || screen);
+  if (ink || (mask && mask!==true)) {
     ctx.beginPath();
     for (let i=0,j=screen.length-1;i<screen.length;j=i++) {
-      if (!ink[i]) continue;
+      if (ink && !ink[i]) continue;
       ctx.moveTo(screen[j][0],screen[j][1]);ctx.lineTo(screen[i][0],screen[i][1]);
     }
   }
@@ -129,22 +132,70 @@ function paintFace(ctx,screen,ink,fill,fixed,dense) {
   ctx.stroke();
 }
 
-function paintPanels(ctx,tree,eye,project,dense=false) {
+// A BSP split can redraw one panel many times. Intersect its lit region
+// with the fragment in the panel's own coordinates, once for this pose.
+// Reuse the result on camera changes, including views from the underside.
+function fragmentLight(piece,mask) {
+  if (piece.sourceMask===mask) return piece.fragment;
+  const {panel,corners}=piece;
+  const [p,q,r]=panel.corners;
+  const n=panel.normal.map(Math.abs), axis=n.indexOf(Math.max(...n)),i=(axis+1)%3,j=(axis+2)%3;
+  const ux=q.point[i]-p.point[i],uy=q.point[j]-p.point[j];
+  const vx=r.point[i]-p.point[i],vy=r.point[j]-p.point[j],det=ux*vy-uy*vx;
+  const boundary=corners.map(({point})=>{
+    const x=point[i]-p.point[i],y=point[j]-p.point[j];
+    return [(x*vy-y*vx)/det,(y*ux-x*uy)/det];
+  });
+  let area=0,lit=mask;
+  for (let k=0,h=boundary.length-1;k<boundary.length;h=k++) {
+    const a=boundary[h],b=boundary[k],dx=b[0]-a[0],dy=b[1]-a[1];
+    area+=a[0]*b[1]-a[1]*b[0];
+    const next=[];
+    for (const poly of lit) {
+      let x=poly[poly.length-2],y=poly[poly.length-1],d=dx*(y-a[1])-dy*(x-a[0]);
+      const out=[];
+      for (let i=0;i<poly.length;i+=2) {
+        const u=poly[i],v=poly[i+1],e=dx*(v-a[1])-dy*(u-a[0]);
+        if (d*e<0) {const t=d/(d-e);out.push(x+t*(u-x),y+t*(v-y));}
+        if (e>=0) out.push(u,v);
+        x=u;y=v;d=e;
+      }
+      if (out.length>=6) next.push(out);
+    }
+    lit=next;
+  }
+  let visible=0;
+  for (const poly of lit) {
+    for (let i=0,j=poly.length-2;i<poly.length;j=i,i+=2) visible+=poly[j]*poly[i+1]-poly[j+1]*poly[i];
+  }
+  piece.sourceMask=mask;
+  piece.fragment=visible<=1e-11?true:visible>=area-1e-11?null:lit;
+  return piece.fragment;
+}
+
+function paintPanels(ctx,tree,eye,project,masks,dense=false) {
   // Geometry can persist across camera rotations. Shade the visible side
   // once per panel for this draw, including all its clipped pieces.
   const painted=new Map();
-  function paint({panel,corners}) {
+  function paint(piece) {
+    let {panel,corners}=piece;
     // Lay down the whole face on its first visit. Nearer pieces redraw over
     // intervening surfaces without leaving transparent antialiasing seams.
+    let mask=masks.get(panel.patch);
     let fill=painted.get(panel);
     if (!fill) {
       corners=panel.corners;
-      fill=panelFill(panel.normal,panel.fixed,eye);
+      fill=panelFill(panel.normal,panel.fixed,eye,mask===true);
       painted.set(panel,fill);
     }
     const screen=corners.map(c=>project(c.point));
     const ink=dense || corners!==panel.corners || corners.some(c=>!c.outline) ? corners.map(c=>c.outline) : null;
-    paintFace(ctx,screen,ink,fill,panel.fixed,dense);
+    if (mask && mask!==true && corners!==panel.corners) {
+      mask=fragmentLight(piece,mask);
+      if (mask===true) fill=panelFill(panel.normal,panel.fixed,eye,true);
+    }
+    const whole=mask && mask!==true && corners!==panel.corners ? panel.corners.map(c=>project(c.point)) : null;
+    paintFace(ctx,screen,ink,fill,panel.fixed,dense,mask,whole);
   }
   function visit(node) {
     if (!node) return;
@@ -219,7 +270,234 @@ function linkOverlap(a,b,src,dst,tol) {
   if (lo<-tol) b.behind.push(a);
 }
 
-function paintSorted(ctx,model,points,eye,project,faces,radius) {
+// A shadow is a non-zero winding fill. In a dense sheet shared edges in
+// opposite directions cancel exactly. A turned-over flap leaves two
+// copies of its projecting crease. Retain both, including at holes.
+function lightTopology(patches) {
+  const ids=new Map(),a=[0],b=[0],dirs=[];
+  for (const patch of patches) {
+    const row=[],v=patch.ids;
+    for (let k=0,j=v.length-1;k<v.length;j=k++) {
+      const lo=Math.min(v[j],v[k]),hi=Math.max(v[j],v[k]),key=lo+","+hi;
+      let id=ids.get(key);
+      if (!id) {id=a.length;ids.set(key,id);a.push(lo);b.push(hi);}
+      row.push(v[j]===lo?id:-id);
+    }
+    dirs.push(row);
+  }
+  return {a,b,dirs,counts:new Int32Array(a.length)};
+}
+function lightContours(topology,patches,xyz) {
+  const {a,b,dirs,counts}=topology;
+  counts.fill(0);
+  for (let i=0;i<patches.length;i++) {
+    const [p,q,r]=patches[i].ids, u=3*(p-1),v=3*(q-1),w=3*(r-1);
+    const area=(xyz[v]-xyz[u])*(xyz[w+1]-xyz[u+1])-(xyz[w]-xyz[u])*(xyz[v+1]-xyz[u+1]);
+    const s=area>0?-1:1,edges=dirs[i];
+    for (let k=0;k<edges.length;k++) {
+      const id=edges[k];
+      if (id>0) counts[id]+=s;
+      else counts[-id]-=s;
+    }
+  }
+  const links=[],starts=[],loops=[];
+  for (let i=1;i<counts.length;i++) {
+    const n=counts[i];
+    if (!n) continue;
+    const from=n>0?a[i]:b[i],to=n>0?b[i]:a[i];
+    if (!links[from]) {links[from]=[];starts.push(from);}
+    for (let j=0;j<Math.abs(n);j++) links[from].push(to);
+  }
+  for (const start of starts) while (links[start].length) {
+    const loop=[];
+    let id=start;
+    do {loop.push(id);id=links[id].pop();} while (id!==start);
+    loops.push(loop);
+  }
+  return loops;
+}
+// A single simple outline winds at most once. Because every patch was
+// oriented alike, positive-area overlaps would force a winding of >=2.
+function singleLayer(loops,xyz) {
+  if (loops.length!==1 || loops[0].length>180) return false;
+  const ids=loops[0], n=ids.length;
+  for (let i=0;i<n;i++) {
+    const u=3*(ids[i]-1),v=3*(ids[(i+1)%n]-1);
+    const x=xyz[u],y=xyz[u+1],r=xyz[v],s=xyz[v+1];
+    const lo=Math.min(x,r),hi=Math.max(x,r),top=Math.min(y,s),bottom=Math.max(y,s);
+    if (hi-lo+bottom-top<1e-12) return false;
+    for (let j=i+2;j<n-(i===0?1:0);j++) {
+      const k=3*(ids[j]-1),h=3*(ids[(j+1)%n]-1);
+      const a=xyz[k],b=xyz[k+1],c=xyz[h],d=xyz[h+1];
+      if (Math.max(a,c)<lo || Math.min(a,c)>hi || Math.max(b,d)<top || Math.min(b,d)>bottom) continue;
+      const m=(a-x)*(s-y)-(b-y)*(r-x),p=(c-x)*(s-y)-(d-y)*(r-x);
+      if (m*p>1e-23) continue;
+      const f=(x-a)*(d-b)-(y-b)*(c-a),g=(r-a)*(d-b)-(s-b)*(c-a);
+      if (f*g<=1e-23) return false;
+    }
+  }
+  return true;
+}
+function fillContours(ctx,loops,shadow) {
+  ctx.beginPath();
+  for (const loop of loops) {
+    const p=shadow[loop[0]-1];
+    ctx.moveTo(p[0],p[1]);
+    for (let i=1;i<loop.length;i++) {
+      const q=shadow[loop[i]-1];
+      ctx.lineTo(q[0],q[1]);
+    }
+    ctx.closePath();
+  }
+  ctx.fill();
+}
+
+// Use the same parallel light as the floor. Store the supporting half-planes
+// once per convex patch, and keep depth affine in this light projection.
+function lightFace(patch,xy) {
+  const ids=patch.ids, poly=[], edges=[];
+  let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity,near=-Infinity,far=Infinity;
+  for (let k=0;k<ids.length;k++) {
+    const i=3*(ids[k]-1), x=xy[i], y=xy[i+1], z=xy[i+2];
+    left=Math.min(left,x);right=Math.max(right,x);
+    top=Math.min(top,y);bottom=Math.max(bottom,y);
+    near=Math.max(near,z);far=Math.min(far,z);
+    poly.push(x,y);
+  }
+  const ux=poly[2]-poly[0],uy=poly[3]-poly[1],vx=poly[4]-poly[0],vy=poly[5]-poly[1];
+  const det=ux*vy-uy*vx;
+  if (Math.abs(det)<1e-14) return null;
+  const z=xy[3*ids[0]-1],uz=xy[3*ids[1]-1]-z,vz=xy[3*ids[2]-1]-z;
+  const dx=(uz*vy-uy*vz)/det,dy=(ux*vz-uz*vx)/det,dz=z-dx*poly[0]-dy*poly[1];
+  const s=Math.sign(det);
+  for (let i=0,j=poly.length-2;i<poly.length;j=i,i+=2) {
+    const a=(poly[j+1]-poly[i+1])*s,b=(poly[i]-poly[j])*s;
+    edges.push(a,b,-a*poly[i]-b*poly[i+1]);
+  }
+  return {patch,poly,edges,left,right,top,bottom,near,far,dx,dy,dz,det,lit:[poly]};
+}
+
+// If a caster edge separates the two polygons no shadow can cross it.
+function separated(edges,poly) {
+  edge: for (let k=0;k<edges.length;k+=3) {
+    const a=edges[k],b=edges[k+1],c=edges[k+2];
+    for (let i=0;i<poly.length;i+=2) {
+      if (a*poly[i]+b*poly[i+1]+c>1e-13) continue edge;
+    }
+    return true;
+  }
+  return false;
+}
+
+// Subtract the caster from the portion still in direct light. The first
+// half-plane handles intersecting paper when contact prevention is off.
+function subtractLight(receiver,caster,scratch) {
+  const ax=caster.dx-receiver.dx,ay=caster.dy-receiver.dy,az=caster.dz-receiver.dz;
+  const lit=receiver.lit, edges=caster.edges;
+  scratch.length=0;
+  let hit=false;
+  for (let n=0;n<lit.length;n++) {
+    let poly=lit[n];
+    const start=scratch.length;
+    for (let k=-3;k<edges.length;k+=3) {
+      const a=k<0?ax:edges[k],b=k<0?ay:edges[k+1],c=k<0?az:edges[k+2],eps=k<0?1e-9:1e-13;
+      let high=-Infinity,low=Infinity;
+      for (let i=0;i<poly.length;i+=2) {
+        const d=a*poly[i]+b*poly[i+1]+c;
+        high=Math.max(high,d);low=Math.min(low,d);
+      }
+      if (high<=eps) {scratch.length=start;scratch.push(lit[n]);poly=null;break;}
+      if (low>=-eps) continue;
+      let x=poly[poly.length-2],y=poly[poly.length-1],d=a*x+b*y+c;
+      const inner=[],outer=[];
+      for (let i=0;i<poly.length;i+=2) {
+        const u=poly[i],v=poly[i+1],e=a*u+b*v+c;
+        if (d*e<0) {
+          const t=d/(d-e),p=x+t*(u-x),q=y+t*(v-y);
+          inner.push(p,q);outer.push(p,q);
+        }
+        if (e>=0) inner.push(u,v);
+        if (e<=0) outer.push(u,v);
+        x=u;y=v;d=e;
+      }
+      if (outer.length>=6) scratch.push(outer);
+      poly=inner;
+    }
+    if (poly) hit=true;
+  }
+  if (hit) receiver.lit=scratch.slice();
+}
+
+// Store only shadowed patches. A true value means total coverage. For
+// partial coverage the remaining lit polygons use the affine basis of
+// the first three corners so the same mask works from either side.
+function panelShadows(patches,points,radius,topology) {
+  const l=paperLight, sx=l.x/l.z, sy=l.y/l.z;
+  const masks=new Map(), inv=1/(radius||1);
+  const flat=!points.some(p=>p[2]!==points[0][2]);
+  if (!topology && flat) return masks;
+  const xyz=new Float64Array(3*points.length), o=points[0];
+  for (let i=0;i<points.length;i++) {
+    const p=points[i],z=p[2]-o[2];
+    xyz[3*i]=(p[0]-o[0]-sx*z)*inv;
+    xyz[3*i+1]=(p[1]-o[1]-sy*z)*inv;
+    xyz[3*i+2]=z*inv;
+  }
+  if (topology) {
+    topology.loops=lightContours(topology,patches,xyz);
+    if (flat || singleLayer(topology.loops,xyz)) return masks;
+  }
+  const faces=[],tmp=[];
+  for (const patch of patches) {
+    const face=lightFace(patch,xyz);
+    if (face) faces.push(face);
+  }
+  faces.sort((a,b)=>a.left-b.left);
+  for (let i=0;i<faces.length;i++) {
+    const a=faces[i];
+    for (let j=i+1;j<faces.length && faces[j].left<a.right;j++) {
+      const b=faces[j];
+      if (a.top>=b.bottom || b.top>=a.bottom || a.patch.owner===b.patch.owner) continue;
+      const onA=a.lit.length && b.near>a.far+1e-9,onB=b.lit.length && a.near>b.far+1e-9;
+      if ((!onA && !onB) || separated(a.edges,b.poly) || separated(b.edges,a.poly)) continue;
+      if (onA) subtractLight(a,b,tmp);
+      if (onB) subtractLight(b,a,tmp);
+    }
+    if (a.lit[0]===a.poly) continue;
+    if (!a.lit.length) {masks.set(a.patch,true);continue;}
+    const p=a.poly,ux=p[2]-p[0],uy=p[3]-p[1],vx=p[4]-p[0],vy=p[5]-p[1];
+    for (const poly of a.lit) {
+      for (let k=0;k<poly.length;k+=2) {
+        const x=poly[k]-p[0],y=poly[k+1]-p[1];
+        poly[k]=(vy*x-vx*y)/a.det;poly[k+1]=(ux*y-uy*x)/a.det;
+      }
+    }
+    masks.set(a.patch,a.lit);
+  }
+  return masks;
+}
+
+// Cut the illuminated polygons out of the panel in one even-odd fill,
+// so overlapping occluders do not darken a region repeatedly.
+function paintMask(ctx,mask,screen,fixed,whole) {
+  const [p,q,r]=whole, ux=q[0]-p[0],uy=q[1]-p[1],vx=r[0]-p[0],vy=r[1]-p[1];
+  ctx.beginPath();ctx.moveTo(screen[0][0],screen[0][1]);
+  for (let i=1;i<screen.length;i++) ctx.lineTo(screen[i][0],screen[i][1]);
+  ctx.closePath();
+  for (const poly of mask) {
+    for (let i=0;i<poly.length;i+=2) {
+      const a=poly[i],b=poly[i+1],x=p[0]+a*ux+b*vx,y=p[1]+a*uy+b*vy;
+      if (i) ctx.lineTo(x,y);
+      else ctx.moveTo(x,y);
+    }
+    ctx.closePath();
+  }
+  // Match panelFill at the ambient floor with 62% opacity.
+  ctx.fillStyle=fixed?"#be945a9e":"#6e92789e";
+  ctx.fill("evenodd");
+}
+
+function paintSorted(ctx,model,points,eye,project,faces,radius,masks) {
   // Clip only pairs whose screen bounds overlap. The two scratch buffers
   // alternate at every clip edge and are reused for the entire frame.
   const src=[],dst=[],tol=radius*1e-9;
@@ -251,12 +529,16 @@ function paintSorted(ctx,model,points,eye,project,faces,radius) {
       stack.pop();face.active=false;
       const {ids,ink,owner}=face.patch, fixed=owner===model.fixedFace;
       const normal=panelNormal(points[ids[0]-1],points[ids[1]-1],points[ids[2]-1]);
-      paintFace(ctx,face.screen,ink,panelFill(normal,fixed,eye),fixed,true);
+      const mask=masks.get(face.patch);
+      // Reuse the fill path if every edge has ink. A partial shadow
+      // rebuilds the outline after filling its own path.
+      const edges=ink.every(Boolean) ? null : ink;
+      paintFace(ctx,face.screen,edges,panelFill(normal,fixed,eye,mask===true),fixed,true,mask);
     } else {
       const cycle=stack.splice(base);
       for (const item of cycle) item.active=false;
       const tree=panelTree(model,points,radius,cycle.map(f=>f.patch));
-      paintPanels(ctx,tree,eye,project,true);
+      paintPanels(ctx,tree,eye,project,masks,true);
     }
   }
   // Mean depth only breaks ties between patches with no occlusion constraint.
@@ -380,6 +662,21 @@ class FoldView {
       if (stroke) {ctx.strokeStyle=stroke;ctx.lineWidth=1.8;ctx.stroke();}
     };
     const projected = points.map(project); this.projected = projected;
+    const large=model.faces.length>LARGE_MODEL, eye=[-cp*sy,-cp*cy,sp];
+    if (this.meshModel!==model) {
+      this.meshModel=model;
+      this.patches=large ? sheetPatches(model) : renderPatches(model);
+      this.maskPoints=null;this.treePoints=null;
+      this.topology=large ? lightTopology(this.patches) : null;
+    }
+    const patches=this.patches;
+    // Light is fixed in model space. Only an accepted pose or model
+    // change invalidates the projected masks, never a view rotation.
+    if (this.maskPoints!==points) {
+      this.masks=panelShadows(patches,points,radius,this.topology);
+      this.maskPoints=points;
+    }
+    const masks=this.masks;
     // A parallel projection shares one screen displacement per unit of
     // height. The floor fades at grazing angles and is hidden from below.
     if (sp>0) {
@@ -397,22 +694,21 @@ class FoldView {
       sctx.setTransform(1,0,0,1,0,0);sctx.clearRect(0,0,sw,sh);
       sctx.setTransform(1/q,0,0,1/q,0,0);sctx.filter="blur("+(7/q)+"px)";
       sctx.fillStyle="rgba(52,77,55,"+Math.min(.10,sp*.4)+")";
-      groundShadow(sctx,model.faces,shadow);
+      if (this.topology) fillContours(sctx,this.topology.loops,shadow);
+      else groundShadow(sctx,model.faces,shadow);
       ctx.drawImage(off,0,0,sw*q,sh*q);
     }
     ctx.lineJoin="round";
-    const large=model.faces.length>LARGE_MODEL, eye=[-cp*sy,-cp*cy,sp];
     if (large) {
-      const patches=model.paintCache ??= sheetPatches(model);
       const faces=patches.map(p=>screenPatch(p,projected)).sort((a,b)=>a.left-b.left);
       this.visible=visibleNodes(this,projected,faces);
-      paintSorted(ctx,model,points,eye,project,faces,radius);
+      paintSorted(ctx,model,points,eye,project,faces,radius,masks);
     } else {
       if (this.treePoints!==points || this.treeModel!==model) {
-        this.tree=panelTree(model,points,radius);
+        this.tree=panelTree(model,points,radius,patches);
         this.treePoints=points;this.treeModel=model;
       }
-      paintPanels(ctx,this.tree,eye,project);
+      paintPanels(ctx,this.tree,eye,project,masks);
       const surfaces=model.renderPieces ? model.renderPieces.map(piece=>piece.ids) : model.faces;
       this.visible = projected.map((p,index) => !surfaces.some(face => {
         if (face.includes(index+1)) return false;

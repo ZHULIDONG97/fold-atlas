@@ -59,6 +59,21 @@ noscript{position:absolute;inset:45% 0 auto;text-align:center}
 #contact-toggle i::before{content:"";display:block;width:13px;height:13px;border-radius:50%;background:white}
 #contact-toggle[aria-checked=true] i{background:#23624a}
 #contact-toggle[aria-checked=true] i::before{transform:translateX(15px)}
+#research-toggle{gap:6px}
+#research-toggle svg:last-child{width:13px;height:13px}
+#research-toggle[aria-expanded=true]{background:#e2eee0;border-color:#91b19c}
+#research-toggle[aria-expanded=true] svg:last-child{transform:rotate(180deg)}
+#research-panel{position:absolute;top:calc(100% + 8px);left:0;width:272px;max-width:100%;
+  max-height:calc(100dvh - 150px);overflow:auto;padding:12px 14px;box-shadow:0 4px 14px #233f3210}
+#research-panel dl{display:grid;grid-template-columns:1fr 1fr;margin:0}
+#research-panel dl>div+div{border-left:1px solid #d7e1d5;padding-left:14px}
+#research-panel dt{font-size:12px;color:#4a6456}
+#research-panel dd{font:600 19px/1.2 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums;
+  letter-spacing:-.3px;margin:4px 0 0;color:#174c39}
+#research-info{position:absolute;top:4px;right:4px;color:#506d5a}
+#research-info svg{width:15px;height:15px}
+#research-notes{font-size:12px;line-height:1.55;border-top:1px solid #d7e1d5;margin-top:10px;color:#415e4f}
+#research-notes p{margin:7px 0 0}
 @media(prefers-reduced-motion:no-preference){
   #contact-toggle i,#contact-toggle i::before{transition:background-color .15s,transform .15s}
 }
@@ -84,7 +99,20 @@ noscript{position:absolute;inset:45% 0 auto;text-align:center}
   #language{padding:0 5px}.tools button:not(#language){width:27px}
   footer{bottom:13px;font-size:11px;padding:5px 9px;white-space:normal;text-align:center;width:max-content;max-width:calc(100% - 22px)}
 }
-@media(max-width:360px){
-  .studio-identity>span{display:none}h1 a{font-size:0;gap:0}
+@media(max-width:500px){
+  .model-actions>button,#research-toggle{padding-inline:7px;gap:4px}
+  .model-actions:lang(en)>button svg:first-child{display:none}
+}
+@media(max-width:420px){
+  .studio-identity{flex:none}.studio-identity>span{display:none}
+  h1 a{font-size:18px;gap:4px;white-space:nowrap}
   .tools{flex:1}.tools select{flex:1;max-width:none}
+  .model-actions:lang(en)>button,.model-actions:lang(en) #research-toggle{font-size:11px;padding-inline:5px}
+}
+@media(max-width:365px){
+  h1 a{font-size:0;gap:0}
+  .model-actions>button svg:first-child{display:none}
+  .model-actions:lang(en) #edit-pattern{width:34px;height:34px;justify-content:center}
+  .model-actions:lang(en) #edit-pattern svg{display:block}
+  .model-actions:lang(en) #edit-pattern span{position:absolute;width:1px;height:1px;overflow:hidden;white-space:nowrap}
 }
