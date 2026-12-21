@@ -37,67 +37,6 @@ test("default and solver selection for the built-in models", () => {
   }
 });
 
-test("instantaneous internal DOF agrees with the reference Jacobian ranks", () => {
-  // Independent SVD at each starting pose. Resch has three extra rigid rotations.
-  const expected = {grid:5,miura:1,resch:5,waterbomb:3,squaretwist:1,yoshimura:11,
-    eggbox:1,accordion:6,tray:4,vertex8:5,twinvertex:5,cloth:93,checker:94,crane:15,stack:16};
-  for (const [key,count] of Object.entries(expected)) {
-    const model = S.toMasters(models[key]), rows = S.constraints(model,null);
-    const points = S.coordinates(model,model.initialBeta);
-    const version = rows.factor.version;
-    assert.equal(S.mobilityMeter(model,rows)(points),count,key);
-    assert.equal(rows.factor.version,version);
-  }
-});
-
-test("near-flat Miura keeps one DOF through a drag without modifying the solver cache", () => {
-  const m = S.toMasters(models.miura), rows = S.constraints(m,null);
-  const input = S.dragInput(m,rows,1), measure = S.mobilityMeter(m,rows);
-  const error = b => S.edgeError(m,S.coordinates(m,b));
-  let beta = m.initialBeta.slice(), minHeight = Infinity;
-  for (let i = 0; i < 43; i++) {
-    beta = finish(S.correctDrag(input,beta,[0,0,.08],1,b=>error(b)<=5e-5,b=>error(b)<=1e-4,
-      [[1,0,0],[0,0,1]])).beta;
-    const points = S.coordinates(m,beta);
-    minHeight = Math.min(minHeight,Math.max(...points.map(p=>Math.abs(p[2]))));
-    const {factor} = rows, version = factor.version;
-    const buffers = [factor.hessian,factor.numeric,factor.work], saved = buffers.map(x=>x.slice());
-    assert.equal(measure(points),1,`step ${i+1}`);
-    assert.equal(factor.version,version);
-    assert.deepEqual(buffers,saved);
-    assert.deepEqual(points,S.coordinates(m,beta));
-  }
-  assert.ok(minHeight<.03);
-});
-
-test("checking near-flat mobility preserves real locks and distinct folding branches", () => {
-  // Three independent bars locate this vertex even at a very small height.
-  const rigid = {sparse:true,fixedFace:1,free:1,dof:[-1,-1,-1,0],
-    vertices:[[0,0,0],[1,0,0],[0,1,0],[.25,.25,.001]],edges:[[1,4],[2,4],[3,4]]};
-  const measure = S.mobilityMeter(rigid,S.constraints(rigid,null));
-  assert.equal(measure(rigid.vertices),0);
-  assert.equal(measure([...rigid.vertices.slice(0,3),[.25,.25,.0015]]),0);
-
-  // Folding just one straight line of Miura leaves three directions.
-  const m = S.toMasters(models.miura), h = m.vertices[1][1], a = .001;
-  const points = m.vertices.map(([x,y,z])=>y<h ? [x,h+(y-h)*Math.cos(a),(y-h)*Math.sin(a)] : [x,y,z]);
-  assert.ok(S.edgeError(m,points)<1e-12);
-  assert.equal(S.mobilityMeter(m,S.constraints(m,null))(points),3);
-});
-
-test("the same cross crease has two flat directions and one after a right-angle fold", () => {
-  const outline = [[-1,-1],[1,-1],[1,1],[-1,1]];
-  const blank = C.build({outline,creases:[]});
-  assert.equal(S.mobilityMeter(blank,S.constraints(blank,null))(blank.vertices),0);
-  const m = C.build({outline,creases:[[[-1,0],[1,0]],[[0,-1],[0,1]]]});
-  const measure = S.mobilityMeter(m,S.constraints(m,null));
-  assert.equal(measure(m.vertices),2);
-  const folded = m.vertices.map(([x,y])=>x>0 ? [0,y,x] : [x,y,0]);
-  assert.equal(S.edgeError(m,folded),0);
-  assert.equal(measure(folded),1);
-  assert.equal(measure(m.vertices),2);
-});
-
 test("the paper crane preserves the source numbering, supports and crease assignments", () => {
   assert.match(html, /<option value="crane" data-en="Paper crane">纸鹤<\/option>/);
   const m = models.crane;

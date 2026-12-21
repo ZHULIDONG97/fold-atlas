@@ -8,20 +8,10 @@ const undoButton=document.getElementById("undo");
 const editButton=document.getElementById("edit-pattern");
 const contactToggle=document.getElementById("contact-toggle");
 const contactKey="foldatlas-contact";
-const researchToggle=document.getElementById("research-toggle");
-const researchPanel=document.getElementById("research-panel");
-const researchInfo=document.getElementById("research-info");
-const researchNotes=document.getElementById("research-notes");
-const mobilityValue=document.getElementById("mobility-value");
-const rigidityValue=document.getElementById("rigidity-value");
-const researchKey="foldatlas-research";
 const editor=new PatternEditor(canvas,activateModel);
 const options=Array.from(menu.options,option=>({option,zh:option.text,en:option.dataset.en}));
 const textByLanguage={
   zh:{
-    research:"研究模式",info:"指标说明",mobility:"瞬时自由度",rigidity:"刚性误差",
-    mobilityNote:"内部一阶自由度不计整体运动、拖动和单侧接触。雅可比矩阵按行归一化，奇异值阈值为 10⁻⁵。初判为 0 时，在构形副本上校正长度误差后复核，未收敛显示 —。平展时的一阶运动未必能持续。",
-    rigidityNote:"各边当前长度与初始长度之差的二范数，单位与模型长度相同。",
     title:"实时折纸",models:"选择折纸构型",reset:"还原构型与视角",exportFile:"导出当前构型为 FOLD",
     undo:"撤销上一步折叠",undoOverlap:"上一构型有面板相交 · 关闭面板接触后可撤销",
     canvas:canvas.getAttribute("aria-label"),fixedPoint:"固定点",panel:"金色面板固定",pin:"仅固定金色节点 P{n}",
@@ -34,9 +24,6 @@ const textByLanguage={
     contact:"面板接触 · 可反向拖动分离",slide:"面板接触 · 沿接触面滑动",push:"面板接触 · 正在顶推"
   },
   en:{
-    research:"Research mode",info:"About these measurements",mobility:"Instantaneous DOF",rigidity:"Rigidity error",
-    mobilityNote:"Internal first-order DOF excludes rigid motion, grips and unilateral contacts. The row-normalized Jacobian uses a 10⁻⁵ singular value cutoff. A zero is rechecked after correcting lengths on a copy. A dash means the estimate is unavailable. At flat poses, some motions may be infinitesimal only.",
-    rigidityNote:"L2 norm of all edge length changes from the reference model, in model length units.",
     title:"Live origami",models:"Choose an origami model",reset:"Reset model and view",exportFile:"Export current model as FOLD",
     undo:"Undo last fold",undoOverlap:"The previous pose has intersecting panels. Turn off contact to undo.",
     canvas:"3D origami. Drag a white vertex to fold. Drag the background to rotate. Touch two different white vertices to fold both. Pinch elsewhere or scroll to zoom. With the view focused, use the bracket keys to select a vertex, the arrow keys to move it, and Escape to deselect.",
@@ -52,7 +39,6 @@ const textByLanguage={
 };
 let language="zh", hintKind="idle", hintNode=0;
 let contactEnabled=false;
-let researchEnabled=false, measureMobility=null;
 // The push demo starts with contact on and keeps its own session setting.
 let stackContact=true;
 const usesContact=(current=model)=>current?.stackLayers ? stackContact : contactEnabled;
@@ -95,7 +81,6 @@ function undoPose() {
   }
   beta=poseHistory.pop().beta;
   camera.points=points;
-  updateMeasurements();
   contact=guard;
   undoButton.disabled=!poseHistory.length;
   finish();
@@ -141,13 +126,6 @@ function setLanguage(value) {
   languageButton.textContent=english?"中文":"English";languageButton.lang=english?"zh-CN":"en";
   languageButton.title=english?"切换到中文":"Switch to English";
   languageButton.setAttribute("aria-label",languageButton.title);
-  researchToggle.querySelector("span").textContent=words.research;
-  researchInfo.title=words.info;
-  researchInfo.setAttribute("aria-label",words.info);
-  document.getElementById("mobility-label").textContent=words.mobility;
-  document.getElementById("rigidity-label").textContent=words.rigidity;
-  document.getElementById("mobility-note").textContent=words.mobilityNote;
-  document.getElementById("rigidity-note").textContent=words.rigidityNote;
   camera.fixedPointLabel=words.fixedPoint;
   editor.language=language;labelDrawingEntry();labelContact();
   if (editor.active) editor.update();
@@ -156,21 +134,6 @@ function setLanguage(value) {
 
 function labelDrawingEntry() {
   editButton.querySelector("span").textContent=draftWords[language][menu.value==="custom"?"edit":"drawOwn"];
-}
-// Sample only displayed poses. View changes, rejected steps and intermediate
-// corrections do not change the geometry measured here.
-function updateMeasurements() {
-  if(!measureMobility) return;
-  const error=FoldSolver.edgeError(model,camera.points,rows.restLengths);
-  mobilityValue.textContent=String(measureMobility(camera.points) ?? "—");
-  rigidityValue.textContent=error===0 ? "0" : error.toExponential(2);
-}
-function syncResearch() {
-  researchToggle.hidden=!model;
-  researchPanel.hidden=!model || !researchEnabled;
-  researchToggle.setAttribute("aria-expanded",String(!researchPanel.hidden));
-  measureMobility=researchPanel.hidden ? null : FoldSolver.mobilityMeter(model,rows);
-  updateMeasurements();
 }
 function labelContact() {
   const words=textByLanguage[language];
@@ -204,7 +167,7 @@ function openEditor() {
   finish();
   menu.value="custom";
   model=null;contact=null;contactReference=null;camera.model=null;camera.drawPattern=()=>editor.draw();
-  labelContact();syncResearch();
+  labelContact();
   clearPoseHistory();
   editButton.hidden=undoButton.hidden=true;
   document.getElementById("reset").hidden=true;document.getElementById("export").hidden=true;
@@ -233,7 +196,6 @@ function activateModel(next,reset=false) {
   beta=initial;
   camera.model=model;
   camera.points=points;
-  syncResearch();
   camera.reset();
   delete canvas.dataset.cursor;
   showHint();
@@ -585,7 +547,6 @@ function* dragSteps(node,target,edit) {
       if(!action.saved) action.saved=rememberPose(candidate,action.contactState);
       beta=candidate;
       camera.points=points;
-      updateMeasurements();
       drag.chain=chain;
       if(sliding) showHint(pushed?"push":"slide");
       else if(!touching && (hintKind==="contact" || hintKind==="slide" || hintKind==="push")) showHint(gesture?"drag":"keys",node);
@@ -879,15 +840,6 @@ canvas.addEventListener("keydown",e=>{
   camera.draw();
 });
 menu.addEventListener("change",loadModel);
-researchToggle.addEventListener("click",()=>{
-  researchEnabled=!researchEnabled;
-  syncResearch();
-  try {localStorage.setItem(researchKey,researchEnabled?"on":"off");} catch { /* Session only. */ }
-});
-researchInfo.addEventListener("click",()=>{
-  researchNotes.hidden=!researchNotes.hidden;
-  researchInfo.setAttribute("aria-expanded",String(!researchNotes.hidden));
-});
 contactToggle.addEventListener("click",toggleContact);
 editButton.addEventListener("click",openEditor);
 languageButton.addEventListener("click",()=>{
@@ -916,7 +868,6 @@ document.getElementById("export").addEventListener("click",()=>{
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 let savedLanguage="zh";
-try {researchEnabled=localStorage.getItem(researchKey)==="on";} catch { /* Default off. */ }
 try {contactEnabled=localStorage.getItem(contactKey)==="on";} catch { /* Default off. */ }
 try {savedLanguage=localStorage.getItem("fold-atlas-language") || localStorage.getItem("foldlab-language") || "zh";} catch { /* Use Chinese by default. */ }
 setLanguage(savedLanguage);

@@ -284,60 +284,20 @@ function contactStudio() {
   return app;
 }
 
-test("near-flat Miura and square twist retain their folding direction with contact off",()=>{
+test("near-flat Miura and square twist fold and undo with contact off",()=>{
   const app=studio(), {nodes,camera}=app;
-  nodes["research-toggle"].click();
-  for (const [key,flat] of [["miura",6],["squaretwist",4]]) {
+  for (const key of ["miura","squaretwist"]) {
     const m=S.toMasters(models[key]);
     app.activateModel({...m,initialBeta:new Float64Array(3*m.free)});
     assert.equal(app.guard(),null);
-    const value=()=>nodes["mobility-value"].textContent;
-    assert.equal(value(),String(flat),key);
+    const flat=camera.points.map(p=>p.slice());
     const [x,y]=camera.projected[0];
     app.correctToward(1,[x,y+2]);
-    const error=S.edgeError(m,camera.points);
-    assert.ok(error>1e-6 && error<1e-4,key);
-    assert.equal(nodes["rigidity-value"].textContent,error.toExponential(2),key);
-    assert.equal(value(),"1",key);
+    assert.ok(camera.points.some((p,i)=>Math.abs(p[2]-flat[i][2])>1e-6),key);
+    assert.ok(S.edgeError(m,camera.points)<1e-4,key);
     nodes.undo.click();
-    assert.equal(value(),String(flat),key);
+    assert.deepEqual(camera.points,flat,key);
   }
-});
-
-test("research mode follows only displayed poses, across drags, undo, drawing and reset",()=>{
-  const data=new Map(), storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
-  const app=studio(storage), {nodes,camera}=app;
-  const toggle=nodes["research-toggle"], panel=nodes["research-panel"];
-  const values=()=>[nodes["mobility-value"].textContent,nodes["rigidity-value"].textContent];
-  assert.ok(panel.hidden);
-  nodes.model.change("checker");
-  toggle.click();
-  assert.equal(panel.hidden,false);
-  assert.deepEqual(values(),["94","0"]);
-  const [x,y]=camera.projected[24];
-  app.correctToward(25,[x+12,y-32]);
-  const error=S.edgeError(camera.model,camera.points);
-  assert.ok(error>0);
-  assert.equal(values()[1],error.toExponential(2));
-  assert.ok(Number(values()[0])<94);
-  nodes.undo.click();
-  assert.deepEqual(values(),["94","0"]);
-  nodes.model.change("custom");
-  assert.ok(panel.hidden && toggle.hidden);
-  nodes.model.change("tray");
-  assert.equal(panel.hidden,false);
-  assert.equal(values()[0],"4");
-  nodes.reset.click();
-  nodes.language.click();
-  assert.equal(nodes["mobility-label"].textContent,"Instantaneous DOF");
-  assert.equal(nodes["rigidity-label"].textContent,"Rigidity error");
-  assert.equal(studio(storage).nodes["research-panel"].hidden,false);
-  toggle.click();
-  const last=values();
-  nodes.model.change("stack");
-  assert.ok(panel.hidden);
-  assert.deepEqual(values(),last);
-  assert.ok(studio(storage).nodes["research-panel"].hidden);
 });
 
 test("drawings select sweep deduplication by vertex count on activation and contact toggle",()=>{
@@ -1620,8 +1580,8 @@ test("a pose keeps its light cache across camera motion, but a replacement pose 
   cam.yaw+=1.3;cam.pitch=-.7;cam.zoom*=1.5;cam.draw();
   assert.equal(cam.masks,first);
   const projected=cam.projected,visible=cam.visible;
-  app.nodes["research-toggle"].click();cam.draw();
-  assert.equal(app.nodes["research-panel"].hidden,false);
+  app.nodes.language.click();
+  assert.equal(app.nodes.language.textContent,"中文");
   assert.equal(cam.masks,first);
   assert.equal(app.guard(),g);assert.equal(cam.points,pose);
   assert.deepEqual(cam.projected,projected);assert.deepEqual(cam.visible,visible);

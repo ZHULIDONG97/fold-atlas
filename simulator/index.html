@@ -4,11 +4,11 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f3f5eb">
   <title>Rigid Origami Simulator · Fold Atlas</title>
-  <link rel="stylesheet" href="studio.css?v=d669d12b03">
-  <script defer src="models.js"></script><script defer src="cloth.js?v=633b8ba989"></script><script defer src="solver.js?v=22638cd57f"></script>
+  <link rel="stylesheet" href="studio.css?v=ab6eb50524">
+  <script defer src="models.js"></script><script defer src="cloth.js?v=633b8ba989"></script><script defer src="solver.js?v=37b3936898"></script>
   <script defer src="contact.js?v=1107aa3864"></script>
   <script defer src="view.js?v=80fe416f1f"></script><script defer src="pattern.js?v=2e7da7ffe1"></script>
-  <script defer src="examples.js?v=cb5032c51c"></script><script defer src="editor.js?v=2929a5e356"></script><script defer src="studio.js?v=91ff9741fa"></script>
+  <script defer src="examples.js?v=cb5032c51c"></script><script defer src="editor.js?v=2929a5e356"></script><script defer src="studio.js?v=1f273ce8d5"></script>
 </head>
 <body>
 <main class="viewport" aria-label="实时折纸">
@@ -73,24 +73,6 @@
     <button type="button" id="contact-toggle" role="switch" aria-checked="false">
       <span>面板接触</span><i aria-hidden="true"></i>
     </button>
-    <button type="button" id="research-toggle" aria-expanded="false" aria-controls="research-panel">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6m-5 0v6L4 19a1.4 1.4 0 0 0 1.2 2h13.6a1.4 1.4 0 0 0 1.2-2L14 9V3M7.5 14h9"/></svg>
-      <span>研究模式</span>
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
-    </button>
-    <section id="research-panel" aria-labelledby="research-toggle" hidden>
-      <dl>
-        <div><dt id="mobility-label">瞬时自由度</dt><dd id="mobility-value">—</dd></div>
-        <div><dt id="rigidity-label">刚性误差</dt><dd id="rigidity-value">—</dd></div>
-      </dl>
-      <button type="button" id="research-info" aria-controls="research-notes" aria-expanded="false" aria-label="指标说明">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M10 9v5m0-8v.4"/></svg>
-      </button>
-      <div id="research-notes" hidden>
-        <p id="mobility-note"></p>
-        <p id="rigidity-note"></p>
-      </div>
-    </section>
   </div>
   <form id="endpoint-editor" hidden novalidate autocomplete="off">
     <span class="endpoint-kind"></span>

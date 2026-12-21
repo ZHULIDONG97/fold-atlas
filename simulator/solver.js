@@ -925,105 +925,6 @@ const FoldSolver = (() => {
     return Math.sqrt(sum);
   }
 
-  // First-order internal mobility of the full supported model. Reuse only the
-  // symbolic sparsity pattern, never the live drag factors or contact rows.
-  function mobilityMeter(model, rows) {
-    const pairs = model.pairs || model.edges;
-    const {n, u, factor} = rows;
-    const {size, start, rowIndex, rowStart, rowSlot, rowEnd, slotStart, edgeSlots} = factor;
-    const blocks = vector(9*size), pivots = vector(3*size), column = vector(n);
-    const tolerance = 1e-5;
-    function countDirections(points) {
-      // J is the current squared-distance Jacobian with unit-norm nonzero
-      // rows. A fixed pair has a zero row. Assemble the lower part of JᵀJ.
-      blocks.fill(0);
-      for (let e = 0; e < pairs.length; e++) {
-        const [a,b] = pairs[e], p = points[a-1], q = points[b-1];
-        const x = p[0]-q[0], y = p[1]-q[1], z = p[2]-q[2];
-        const first = u.start[e], last = u.start[e+1];
-        let norm2 = 0;
-        for (let t = first; t < last; t++) norm2 += u.coef[t]*u.coef[t];
-        norm2 *= x*x+y*y+z*z;
-        if (norm2 === 0) continue;
-        let slot = slotStart[e];
-        for (let i = first; i < last; i++) for (let j = first; j <= i; j++) {
-          // The solver stores six symmetric entries per block. LDLᵀ needs all nine.
-          const h = 9*(edgeSlots[slot++]/6), s = u.coef[i]*u.coef[j]/norm2;
-          blocks[h] += s*x*x; blocks[h+1] += s*x*y; blocks[h+2] += s*x*z;
-          blocks[h+3] += s*x*y; blocks[h+4] += s*y*y; blocks[h+5] += s*y*z;
-          blocks[h+6] += s*x*z; blocks[h+7] += s*y*z; blocks[h+8] += s*z*z;
-        }
-      }
-
-      // Negative pivots of JᵀJ − tol²I count the squared singular values
-      // below tol², including implicit zeros for a wide Jacobian.
-      let nullity = 0;
-      for (let j = 0; j < n/3; j++) {
-        const lo = start[j], hi = start[j+1];
-        for (let axis = 0; axis < 3; axis++) {
-          const col = 3*j+axis;
-          for (let t = lo; t < hi; t++) for (let k = 0; k < 3; k++) {
-            column[3*rowIndex[t]+k] = blocks[9*t+3*axis+k];
-          }
-          // Subtract earlier columns of L D Lᵀ, including this master's
-          // already factored axes. Each occupied slot carries its own D.
-          for (let r = rowStart[j]; r <= rowStart[j+1]; r++) {
-            const local = r === rowStart[j+1];
-            const first = local ? lo : rowSlot[r], end = local ? hi : rowEnd[r];
-            for (let k = 0; k < (local ? axis : 3); k++) {
-              const scale = blocks[9*first+3*k+axis]*pivots[3*first+k];
-              if (scale === 0) continue;
-              for (let t = first; t < end; t++) {
-                const v = 3*rowIndex[t], h = 9*t+3*k;
-                column[v] -= scale*blocks[h];
-                column[v+1] -= scale*blocks[h+1];
-                column[v+2] -= scale*blocks[h+2];
-              }
-            }
-          }
-          const pivot = column[col]-tolerance*tolerance;
-          // Do not publish a count if the unpivoted factorization breaks down.
-          if (!Number.isFinite(pivot) || Math.abs(pivot) < Number.EPSILON) return null;
-          if (pivot < 0) nullity++;
-          for (let t = lo; t < hi; t++) {
-            pivots[3*t+axis] = pivot;
-            for (let k = 0; k < 3; k++) blocks[9*t+3*axis+k] = column[3*rowIndex[t]+k]/pivot;
-          }
-        }
-      }
-      // Pinning just one point leaves three rigid rotations of the sheet.
-      const internal = nullity - (model.fixedFace == null ? 3 : 0);
-      return internal >= 0 ? internal : null;
-    }
-
-    // Near flat, a small length residual can lift a mechanism's singular
-    // value above the cutoff. Verify an apparent lock on a private copy.
-    // Share the symbolic pattern only, since dragging caches numeric factors.
-    let check;
-    return function measure(points) {
-      const count = countDirections(points);
-      if (count !== 0 || !n) return count;
-      check ??= {...rows, exact:false, factor:{...factor, hessian:null, numeric:null, work:null}};
-      const beta = vector(n);
-      model.masterVertex.forEach((v,j) => {
-        for (let k = 0; k < 3; k++) beta[3*j+k] = points[v][k]-model.vertices[v][k];
-      });
-      // The squared-distance residual and damping both scale as length².
-      // Reduce damping with the residual to stay on the nearby folding branch.
-      const target = 1e-12*dot(rows.p,rows.p)/rows.count;
-      for (let step = 0; step <= 24; step++) {
-        const {residual,gradient,hessian} = sparse.evaluate(check,beta,beta);
-        if (residual <= target) return step ? countDirections(coordinates(model,beta)) : count;
-        if (step === 24) break;
-        const l = sparse.cholesky(hessian,Math.max(target,.05*residual),n,check);
-        if (!l) break;
-        const delta = sparse.solve(l,gradient,check);
-        for (let k = 0; k < n; k++) beta[k] += delta[k];
-      }
-      return null; // An unconverged check cannot establish a lock.
-    };
-  }
-
   // If derivatives are requested, accumulate J'J and the exact residual curvature.
   function evaluate(rows, beta, start, lambda, derivatives) {
     const n = beta.length, r = n/3;
@@ -1556,5 +1457,5 @@ const FoldSolver = (() => {
   function supportNodes(model) {
     return model.fixedFace == null ? [model.fixedNode] : model.faces[model.fixedFace-1];
   }
-  return {constraints, toMasters, coordinates, dragInput, correctDrag, correctDragSeed, contactInput, transmitsPressure, slidePredictor, edgeError, mobilityMeter, residualNorm, correct, correctSteps, supportNodes};
+  return {constraints, toMasters, coordinates, dragInput, correctDrag, correctDragSeed, contactInput, transmitsPressure, slidePredictor, edgeError, residualNorm, correct, correctSteps, supportNodes};
 })();
