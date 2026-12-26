@@ -4,33 +4,80 @@ const camera=new FoldView(canvas);
 const menu=document.getElementById("model");
 const hint=document.getElementById("hint");
 const languageButton=document.getElementById("language");
+const idToggle=document.getElementById("show-ids");
 const undoButton=document.getElementById("undo");
 const editButton=document.getElementById("edit-pattern");
 const contactToggle=document.getElementById("contact-toggle");
 const contactKey="foldatlas-contact";
+const researchToggle=document.getElementById("research-toggle");
+const researchPanel=document.getElementById("research-panel");
+const flatStart=document.getElementById("initial-flat");
+const flatInitials=new WeakMap();
+const researchInfo=document.getElementById("research-info");
+const researchNotes=document.getElementById("research-notes");
+const fixPanel=document.getElementById("fix-panel");
+const fixCrease=document.getElementById("fix-crease");
+const panelTags=document.getElementById("fixed-panels");
+const mobilityValue=document.getElementById("mobility-value");
+const spectrumNote=document.getElementById("spectrum-note");
+const rankNote=document.getElementById("rank-note");
+const rigidityValue=document.getElementById("rigidity-value");
+const researchKey="foldatlas-research";
 const editor=new PatternEditor(canvas,activateModel);
 const options=Array.from(menu.options,option=>({option,zh:option.text,en:option.dataset.en}));
 const textByLanguage={
   zh:{
+    research:"研究模式",info:"指标说明",mobility:"一阶自由度",rigidity:"刚性误差",
+    flatStart:"平坦初态",useFlat:"从平坦初态开始，恢复模型的初始约束",
+    fixPanel:"固定节点",releasePanel:"解除固定",faceName:"面板 {n}",
+    fixCrease:"固定折痕",pickCrease:"点击固定当前折角，计入一阶自由度 · 再点解除 · Esc 退出选取",
+    pickBoth:"点节点逐个固定，点面内整组固定，点折痕固定折角 · Esc 退出选取",
+    panelTip:"点节点逐个固定，点面内整组固定 · 再点解除",creaseTip:"固定折角计入一阶自由度 · 再点解除",bothTip:"点节点逐个固定，点面内整组固定，点线固定折角",
+    lockFailed:"当前折角误差过大，未固定折痕",
+    pickPanel:"点击节点固定当前位置，点面内固定整组节点 · 再点解除 · Esc 退出选取",originalPanel:"初始面 {n}",floating:"未固定节点 · 已扣除整体运动",
+    refining:"正在校正当前构形至研究精度…",refineFailed:"校正未达到研究精度，已保留原构形和普通模式",
+    compatibilityNote:"二至四阶按多项式系数矩阵的秩统计线性独立的相容方程。方程数可以超过一阶自由度，两者不能直接相减。约束雅可比满行秩时，没有额外的高阶相容方程。",
+    mobilityNote:"按顶点位移度量，将雅可比各行归一化。计数取小于 10⁻⁵ 的奇异值个数，扣除整体运动，忽略拖动和接触。",
+    rankNote:"相对长度残差 RMS 为 {rms}，峰值为 {peak}。多分区取最大值。进入研究模式时先关闭面板接触，再校正构形。校正后可手动开启接触。拖动只接受各活动分区 RMS ≤ 10⁻¹² 且峰值 ≤ 5 × 10⁻¹¹ 的构形。",
+    invalid:"当前构形误差过大或判秩不稳定，计数留空。",
+    spectrum:"截断为 10⁻⁶、10⁻⁵、10⁻⁴、10⁻³ 时分别计得 {counts}。",
+    scanning:"正在检查奇异值…",uncertain:"无法稳定分辨小奇异值。",
+    rigidityNote:"刚性误差为各边长变化的二范数，单位与模型长度相同。",
     title:"实时折纸",models:"选择折纸构型",reset:"还原构型与视角",exportFile:"导出当前构型为 FOLD",
     undo:"撤销上一步折叠",undoOverlap:"上一构型有面板相交 · 关闭面板接触后可撤销",
-    canvas:canvas.getAttribute("aria-label"),fixedPoint:"固定点",panel:"金色面板固定",pin:"仅固定金色节点 P{n}",
+    canvas:canvas.getAttribute("aria-label"),fixedPoint:"固定点",panel:"金色方点为固定节点",pin:"仅固定金色节点 P{n}",
     gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖白点折叠 · 拖空白旋转 · 双指拖不同白点折叠 · 其他位置捏合缩放",
-    drag:"正在拖动 P{n}",dual:"双指折叠 · P{n} 和 P{m}",fixed:"固定节点 P{n}",onPanel:"P{n} 属于固定面板",
-    keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制",
+    drag:"正在拖动 P{n}",dual:"双指折叠 · P{n} 和 P{m}",fixed:"固定节点 P{n}",onPanel:"P{n} 已随面板整组固定",
+    keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制",dependent:"P{n} 的位置仍由其他固定节点和面板刚性决定",unresolved:"本步未达到研究精度，保留上一构形",
     press:"向下拖动橙色点 P{n} 推动各层 · 向上拉开",freeStack:"开启面板接触可传递推力 · 当前各层可相互穿过",
     contactLabel:"面板接触",enableContact:"开启接触，防止穿透，允许贴面滑动和顶推可动面板",disableContact:"关闭接触，允许面板相互穿过",
     contactInvalid:"无法开启接触 · 请先分开相交的面板或还原构型",
     contact:"面板接触 · 可反向拖动分离",slide:"面板接触 · 沿接触面滑动",push:"面板接触 · 正在顶推"
   },
   en:{
+    research:"Research mode",info:"About these measurements",mobility:"First-order DOF",rigidity:"Rigidity error",
+    flatStart:"Flat",useFlat:"Start flat with the original supports",
+    fixPanel:"Pin nodes",releasePanel:"Release",faceName:"Panel {n}",
+    fixCrease:"Fix crease",pickCrease:"Fix angles and include them in the DOF count · Tap again to release · Esc exits",
+    pickBoth:"Tap a node, a panel for all its nodes, or a crease for its angle · Esc exits",
+    panelTip:"Tap a node or panel. Tap again to release.",creaseTip:"Fixed angles affect DOF. Tap again to release.",bothTip:"Tap nodes, panels or creases. Tap again to release.",
+    lockFailed:"The current angle is outside locking tolerance.",
+    pickPanel:"Tap a node to pin it or a panel to pin all its nodes · Tap again to release · Esc exits",originalPanel:"Initial panel {n}",floating:"No nodes pinned · Global motion excluded",
+    refining:"Refining the current pose to research precision…",refineFailed:"Research precision not reached. Original pose kept in normal mode.",
+    compatibilityNote:"Orders 2–4 show the rank of the compatibility equations’ coefficient matrix. This count can exceed first-order DOF and cannot be subtracted from it. A full-row-rank constraint Jacobian leaves no additional compatibility equations.",
+    mobilityNote:"Count below 10⁻⁵ in the vertex metric with unit Jacobian rows. Rigid motion, grips and contact are excluded.",
+    rankNote:"Relative length error · RMS {rms}, peak {peak}. Maxima across parts are shown. Entry turns off panel contact before refining the pose. You can turn it back on afterwards. Research drags require RMS ≤ 10⁻¹² and peak ≤ 5 × 10⁻¹¹ on each active part.",
+    invalid:"A dash means that the current pose or rank check is unreliable.",
+    spectrum:"Counts at 10⁻⁶, 10⁻⁵, 10⁻⁴ and 10⁻³ are {counts}.",
+    scanning:"Checking the singular values…",uncertain:"Small singular values could not be resolved.",
+    rigidityNote:"Rigidity error is the L2 norm of edge length changes, in model length units.",
     title:"Live origami",models:"Choose an origami model",reset:"Reset model and view",exportFile:"Export current model as FOLD",
     undo:"Undo last fold",undoOverlap:"The previous pose has intersecting panels. Turn off contact to undo.",
     canvas:"3D origami. Drag a white vertex to fold. Drag the background to rotate. Touch two different white vertices to fold both. Pinch elsewhere or scroll to zoom. With the view focused, use the bracket keys to select a vertex, the arrow keys to move it, and Escape to deselect.",
-    fixedPoint:"Fixed",panel:"Gold panel fixed",pin:"Gold vertex P{n} fixed",
+    fixedPoint:"Fixed",panel:"Gold squares mark fixed vertices",pin:"Gold vertex P{n} fixed",
     gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag one or two vertices to fold · Swipe background to rotate · Pinch elsewhere to zoom",
     drag:"Dragging P{n}",dual:"Folding P{n} and P{m}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
-    keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction",
+    keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction",dependent:"Other pinned nodes and rigid panels still determine P{n}’s position",unresolved:"Research tolerance not reached · Keeping the previous pose",
     press:"Drag orange P{n} down to push the stack · Lift to separate",freeStack:"Turn on contact to push the stack · Layers can currently pass through each other",
     contactLabel:"Panel contact",enableContact:"Prevent crossings and allow panels to slide and push each other",disableContact:"Allow panels to pass through each other",
     contactInvalid:"Contact stays off. Separate intersecting panels or reset the model first.",
@@ -39,6 +86,9 @@ const textByLanguage={
 };
 let language="zh", hintKind="idle", hintNode=0;
 let contactEnabled=false;
+let researchEnabled=false, measureMobility=null, entry=null;
+let startFlat=false;
+const picking=new Set();
 // The push demo starts with contact on and keeps its own session setting.
 let stackContact=true;
 const usesContact=(current=model)=>current?.stackLayers ? stackContact : contactEnabled;
@@ -50,28 +100,65 @@ const touchPoints=new Map();
 const poseHistory=[];
 const undoLimit=100;
 let arrowEdit=null;
+const drive=new FoldDrive(camera,{
+  get beta(){return beta;},
+  get contact(){return contact;},
+  endGrip(){if (gesture || job || frame) finish();},
+  recount:rebuildCounter,
+  saveLock(){rememberPose(beta,null,{lockOnly:true});},
+  commit(next,edit) {
+    if (!edit.saved) edit.saved=rememberPose(next.beta,edit.checkpoint);
+    beta=next.beta; camera.points=next.points;
+    updateMeasurements();
+  }
+});
+const compatibility=new CompatibilityPanel(()=>{
+  if(!researchEnabled || entry || !model) throw Error("precision");
+  return FoldCompatibility.snapshot(model,rows,camera.points,beta,drive.fixedCreases(),measureMobility?.details);
+});
 function clearPoseHistory() {
   poseHistory.length=0;
   undoButton.disabled=true;
 }
-function rememberPose(next,contactState) {
-  if(!beta.some((x,i)=>x!==next[i])) return false;
+function rememberPose(next,contactState,{lockOnly=false,panelOnly=false,fromOrdinary=false,force=false}={}) {
+  if(!force && !lockOnly && !panelOnly && beta.length===next.length && !beta.some((x,i)=>x!==next[i])) return false;
   if(poseHistory.length===undoLimit) poseHistory.shift();
-  poseHistory.push({beta:beta.slice(),contactState});
+  poseHistory.push({model,beta:beta.slice(),startFlat,contactState,lockOnly,panelOnly,fromOrdinary,locks:[...drive.locks.values()]});
   undoButton.disabled=false;
   return true;
 }
 function undoPose() {
+  drive.endTurn();
   if(!model || editor.active) return;
+  if(entry) {setResearch(false);return;}
+  if(drive.command && !drive.command.edit.saved) {drive.stop();finish();return;}
+  if(drive.command) drive.stop();
   // A quick release may still be waiting for its first accepted frame.
   // Cancel that gesture without consuming the preceding completed edit.
   if(gesture?.node && !gesture.saved && (frame || job)) {finish();return;}
   const previous=poseHistory.at(-1);
   if(!previous) return;
-  const points=FoldSolver.coordinates(model,previous.beta);
+  // A lock edit never moved the sheet. Rebuilding its coordinates would
+  // discard the incoming direction used to leave a near-contact fold.
+  if(previous.lockOnly) {
+    poseHistory.pop();
+    drive.restore(previous.locks);
+    rebuildCounter();
+    undoButton.disabled=!poseHistory.length;
+    finish();
+    return;
+  }
+  if(previous.panelOnly) {
+    poseHistory.pop();
+    usePanelBasis(previous.model,previous.beta,previous.locks);
+    undoButton.disabled=!poseHistory.length;
+    finish();
+    return;
+  }
+  const points=FoldSolver.coordinates(previous.model,previous.beta);
   let guard=contact;
   if(guard && !guard.restore(previous.contactState)) {
-    try {guard=new FoldContact(model,points,contactReference);}
+    try {guard=new FoldContact(previous.model,points,contactReference);}
     catch {
       // This pose may have been folded with contact off. Keep both the
       // live pose and its history until the user chooses to turn it off.
@@ -80,8 +167,18 @@ function undoPose() {
     }
   }
   beta=poseHistory.pop().beta;
+  startFlat=researchEnabled && previous.startFlat;
+  labelFlatStart();
   camera.points=points;
   contact=guard;
+  if(previous.fromOrdinary && researchEnabled) setResearch(false);
+  else if(!researchEnabled) {
+    if(previous.model!==model) bindModel(previous.model,beta);
+  } else if(previous.model!==model) usePanelBasis(previous.model,beta,previous.locks);
+  else {
+    drive.restore(previous.locks);
+    rebuildCounter();
+  }
   undoButton.disabled=!poseHistory.length;
   finish();
 }
@@ -89,17 +186,22 @@ function undoPose() {
 function showHint(kind="idle",node=0) {
   hintKind=kind;hintNode=node;
   if(!model || editor.active) return;
-  if(kind==="contactInvalid" || kind==="undoOverlap") hint.dataset.error="";
+  if(kind==="contactInvalid" || kind==="undoOverlap" || kind==="refineFailed") hint.dataset.error="";
   else delete hint.dataset.error;
   const words=textByLanguage[language];
   if(kind==="idle") {
+    if(picking.size) {
+      hint.textContent=picking.size===2?words.pickBoth:picking.has("panel")?words.pickPanel:words.pickCrease;
+      return;
+    }
     if(model.stackLayers) {
       hint.textContent=stackContact ? words.press.replace("{n}",model.stackTip) : words.freeStack;
       return;
     }
-    const support=model.fixedFace==null?words.pin.replace("{n}",model.fixedNode):words.panel;
+    const support=fixedNodes.length>1 ? words.panel :
+      fixedNodes.length ? words.pin.replace("{n}",fixedNodes[0]) : words.floating;
     hint.textContent=support+" · "+(matchMedia("(pointer:coarse)").matches?words.touch:words.gestures);
-    if (menu.value==="custom" && model.faces.length===1) hint.textContent=draftWords[language].single;
+    if (menu.value==="custom" && model.faces.length===1 && model.fixedFace) hint.textContent=draftWords[language].single;
   } else if(kind==="drag" && gesture?.second) {
     hint.textContent=words.dual.replace("{n}",node).replace("{m}",gesture.second.node);
   } else hint.textContent=words[kind].replace("{n}",node);
@@ -108,6 +210,9 @@ function showHint(kind="idle",node=0) {
 function setLanguage(value) {
   language=value==="en"?"en":"zh";
   const words=textByLanguage[language],english=language==="en";
+  drive.language(english);
+  compatibility.language(english);
+  labelFlatStart();labelSupports();
   document.documentElement.lang=english?"en":"zh-CN";
   const home=document.getElementById("atlas-home");
   home.title=english?"Back to Fold Atlas home":"返回 Fold Atlas 首页";
@@ -126,14 +231,297 @@ function setLanguage(value) {
   languageButton.textContent=english?"中文":"English";languageButton.lang=english?"zh-CN":"en";
   languageButton.title=english?"切换到中文":"Switch to English";
   languageButton.setAttribute("aria-label",languageButton.title);
+  labelIds();
+  researchToggle.querySelector("span").textContent=words.research;
+  researchInfo.title=words.info;
+  researchInfo.setAttribute("aria-label",words.info);
+  document.getElementById("mobility-label").textContent=words.mobility;
+  document.getElementById("rigidity-label").textContent=words.rigidity;
+  document.getElementById("mobility-note").textContent=words.mobilityNote;
+  document.getElementById("compatibility-note").textContent=words.compatibilityNote;
+  document.getElementById("rigidity-note").textContent=words.rigidityNote;
+  describeRank();
   camera.fixedPointLabel=words.fixedPoint;
   editor.language=language;labelDrawingEntry();labelContact();
   if (editor.active) editor.update();
   else {showHint(hintKind,hintNode);camera.draw();}
 }
 
+// Develop a model once, using its original support even if the user has
+// already released that panel. A nondevelopable mesh gets no flat option.
+function flatData(source) {
+  const root=source.rootModel || source;
+  if(!flatInitials.has(root)) {
+    const beta=FoldSolver.flatInitialBeta(root);
+    flatInitials.set(root,beta && {beta,points:FoldSolver.coordinates(root,beta)});
+  }
+  return flatInitials.get(root);
+}
+function labelFlatStart() {
+  const words=textByLanguage[language];
+  const data=researchEnabled && model && flatData(model);
+  flatStart.hidden=!data;
+  flatStart.disabled=!data || !!entry;
+  flatStart.querySelector("span").textContent=words.flatStart;
+  flatStart.title=words.useFlat;
+  flatStart.setAttribute("aria-pressed",String(startFlat));
+}
 function labelDrawingEntry() {
   editButton.querySelector("span").textContent=draftWords[language][menu.value==="custom"?"edit":"drawOwn"];
+}
+function supportSelection() {
+  const panels=new Set(),nodes=new Set();
+  if(model?.fixedFace) panels.add(model.fixedFace);
+  if(model?.fixedNode) nodes.add(model.fixedNode);
+  for(const id of model?.fixedPanels || []) panels.add(id);
+  for(const id of model?.nodePins || []) nodes.add(id);
+  return {panels,nodes};
+}
+function labelSupports() {
+  const words=textByLanguage[language];
+  fixPanel.querySelector("span").textContent=words.fixPanel;
+  fixPanel.setAttribute("aria-pressed",String(picking.has("panel")));
+  fixPanel.title=words.pickPanel;
+  fixPanel.disabled=!!entry || !model?.vertices.length;
+  fixCrease.querySelector("span").textContent=words.fixCrease;
+  fixCrease.setAttribute("aria-pressed",String(picking.has("crease")));
+  fixCrease.title=words.pickCrease;
+  fixCrease.disabled=!!entry || !drive.edges?.length;
+  drive.updateTip(picking.size===2?words.bothTip:
+    picking.has("panel")?words.panelTip:picking.has("crease")?words.creaseTip:"");
+  const {panels,nodes}=supportSelection();
+  panelTags.hidden=!panels.size && !nodes.size;
+  panelTags.textContent="";
+  const addTag=(label,release)=>{
+    const tag=document.createElement("button");
+    tag.type="button";
+    tag.textContent=label;
+    tag.title=words.releasePanel+" "+label;
+    tag.setAttribute("aria-label",tag.title);
+    tag.addEventListener("click",release);
+    panelTags.appendChild(tag);
+  };
+  for(const id of panels) {
+    const label=(id===model.fixedFace?words.originalPanel:words.faceName).replace("{n}",id);
+    addTag(label,()=>toggleSupport("panel",id));
+  }
+  for(const id of nodes) addTag("P"+id,()=>toggleSupport("pin",id));
+}
+function chooseSupport(tool) {
+  if(gesture || job || frame) finish();
+  drive.endTurn();
+  if(drive.command) drive.stop();
+  if(!tool) picking.clear();
+  else if(!picking.delete(tool)) picking.add(tool);
+  camera.panelPreview=camera.inspected=null;
+  drive.hovered=camera.hovered=camera.selected=null;
+  delete canvas.dataset.cursor;
+  labelSupports();showHint();camera.draw();
+}
+function bindModel(next,displacements) {
+  camera.model=model=next;
+  beta=displacements;
+  fixedNodes=FoldSolver.supportNodes(model);
+  rows=FoldSolver.constraints(model,null);
+}
+function rebuildCounter() {
+  if(!researchEnabled || !model) return;
+  measureMobility=FoldSolver.mobilityMeter(model,rows,{live:true,fixedCreases:drive.fixedCreases()});
+  updateMeasurements();
+}
+function usePanelBasis(next,displacements,locks) {
+  camera.panelPreview=null;
+  bindModel(next,displacements);
+  const signs=drive.endpoints, controls=drive.driving?drive.selection:[];
+  drive.activate(model,rows);
+  drive.endpoints=signs;
+  drive.restore(locks,controls);
+  labelSupports();
+  rebuildCounter();
+}
+function toggleSupport(kind,id) {
+  if(!researchEnabled || entry || !model || !id) return;
+  const {panels,nodes}=supportSelection();
+  if(kind==="panel") {
+    if(!panels.delete(id)) {
+      const group=model.faces[id-1];
+      if(group.every(v=>nodes.has(v))) for(const v of group) nodes.delete(v);
+      else panels.add(id);
+    }
+  } else if(kind==="pin") {
+    // Releasing a tag removes just that source of support.
+    nodes.delete(id);
+  } else if(!fixedNodes.includes(id)) {
+    nodes.add(id);
+  } else {
+    // A direct tap overrides every group containing this vertex. Split
+    // those groups, retaining the other pins and any untouched panels.
+    nodes.delete(id);
+    const other=new Set();
+    for(const face of panels) {
+      const group=model.faces[face-1];
+      if(!group.includes(id)) continue;
+      panels.delete(face);
+      for(const v of group) if(v!==id) other.add(v);
+    }
+    for(const face of panels) for(const v of model.faces[face-1]) other.delete(v);
+    for(const v of other) nodes.add(v);
+  }
+  if(gesture || job || frame) finish();
+  drive.endTurn();
+  if(drive.command) drive.stop();
+  const next=FoldSolver.withSupports(model,camera.points,panels,nodes);
+  rememberPose(beta,null,{panelOnly:true});
+  usePanelBasis(next,FoldSolver.displacements(next,camera.points),[...drive.locks.values()]);
+  finish();
+}
+// Ordinary mode pins the initial face at its current position and attitude.
+// Preserve both the live points and every undo pose in their own world frame.
+function releasePanels() {
+  for(const pose of poseHistory) if(pose.model.rootModel && !pose.lockOnly && !pose.panelOnly) {
+    const points=FoldSolver.coordinates(pose.model,pose.beta);
+    pose.model=FoldSolver.withFixedPanels(pose.model,points,[],true);
+    pose.beta=FoldSolver.displacements(pose.model,points);
+  }
+  if(!model?.rootModel) return;
+  const next=FoldSolver.withFixedPanels(model,camera.points,[],true);
+  bindModel(next,FoldSolver.displacements(next,camera.points));
+  showHint();
+}
+
+// A spectrum scan belongs only to the visible pose and the open notes.
+let scanFrame=0, spectrum;
+function clearSpectrum() {
+  if(scanFrame) cancelAnimationFrame(scanFrame);
+  scanFrame=0;
+  spectrum=undefined;
+}
+function scanSpectrum() {
+  if(!measureMobility?.details || !model.free || scanFrame || spectrum!==undefined) return;
+  const steps=measureMobility.spectrum(camera.points);
+  function advance() {
+    const end=performance.now()+3;
+    do {
+      const step=steps.next();
+      if(step.done) {scanFrame=0;spectrum=step.value;describeRank();return;}
+    } while(performance.now()<end);
+    scanFrame=requestAnimationFrame(advance);
+  }
+  // A continued drag cancels the scan before any work is done.
+  scanFrame=requestAnimationFrame(()=>{scanFrame=requestAnimationFrame(advance);});
+}
+function describeRank() {
+  if(researchNotes.hidden) return;
+  const detail=measureMobility?.details, words=textByLanguage[language];
+  const format=value=>value===0 ? "0" : value.toExponential(2).replace("e-","e‑");
+  scanSpectrum();
+  rankNote.hidden=!measureMobility;
+  rankNote.textContent=detail ? words.rankNote.replace("{rms}",format(detail.rms))
+    .replace("{peak}",format(detail.peak)) : words.invalid;
+  spectrumNote.hidden=!detail || !model.free;
+  spectrumNote.textContent=scanFrame ? words.scanning : !spectrum ? words.uncertain :
+    words.spectrum.replace("{counts}",spectrum.counts.join(" / "));
+}
+// Sample only displayed poses. View changes, rejected steps and intermediate
+// corrections do not change the geometry measured here.
+function updateMeasurements() {
+  compatibility.close();
+  clearSpectrum();
+  if(!measureMobility) return;
+  drive.update();
+  const error=FoldSolver.edgeError(model,camera.points,rows.restLengths);
+  mobilityValue.textContent=String(measureMobility(camera.points) ?? "—");
+  compatibility.available(measureMobility.details);
+  describeRank();
+  rigidityValue.textContent=error===0 ? "0" : error.toExponential(2);
+}
+// Enter research mode with a single, atomic projection. The displayed
+// coordinates and history stay untouched until the whole sheet passes.
+function* refineEntry(run) {
+  const next=yield* run.meter.refine(beta,camera.points);
+  if(!next || FoldSolver.edgeError(model,next.points,rows.restLengths,1e-4)>1e-4) return null;
+  return next;
+}
+function closeEntry() {
+  if(!entry) return;
+  if(entry.frame) cancelAnimationFrame(entry.frame);
+  entry=null;
+  labelFlatStart();
+  researchPanel.setAttribute("aria-busy","false");
+  contactToggle.disabled=researchInfo.disabled=document.getElementById("export").disabled=false;
+  if(hintKind==="refining") showHint();
+}
+function syncResearch(saveEntry=false) {
+  compatibility.close();
+  compatibility.available(null);
+  if(picking.size) {picking.clear();showHint();}
+  camera.panelPreview=camera.inspected=null;
+  closeEntry();
+  clearSpectrum();
+  researchToggle.hidden=!model;
+  researchPanel.hidden=!model || !researchEnabled;
+  if(researchPanel.hidden) startFlat=false;
+  labelFlatStart();
+  researchToggle.setAttribute("aria-expanded",String(!researchPanel.hidden));
+  measureMobility=null;
+  drive.activate(null,rows);
+  labelSupports();
+  if(researchPanel.hidden) return;
+
+  // Refinement can move touching panels into each other. Start every
+  // research projection unguarded, including sessions restored on load.
+  setContact(false);
+  compatibility.available(null,true);
+  const run=entry={meter:FoldSolver.mobilityMeter(model,rows,{live:true})};
+  const steps=refineEntry(run);
+  function advance() {
+    if(entry!==run) return;
+    const end=performance.now()+7;
+    let step;
+    try {
+      do {
+        step=steps.next();
+        if(step.done) break;
+      } while(performance.now()<end);
+    } catch {
+      step={done:true,value:null};
+    }
+    if(!step.done) {
+      if(!run.frame) {
+        researchPanel.setAttribute("aria-busy","true");
+        labelFlatStart();
+        contactToggle.disabled=researchInfo.disabled=document.getElementById("export").disabled=true;
+        fixPanel.disabled=fixCrease.disabled=true;
+        mobilityValue.textContent=rigidityValue.textContent="…";
+        describeRank();
+        showHint("refining");
+      }
+      run.frame=requestAnimationFrame(advance);
+      return;
+    }
+    const next=step.value;
+    if(!next?.beta) {
+      setResearch(false);
+      showHint("refineFailed");
+      return;
+    }
+    closeEntry();
+    if(saveEntry && next.beta!==beta) rememberPose(next.beta,null,{fromOrdinary:true});
+    beta=next.beta;
+    camera.points=next.points;
+    measureMobility=run.meter;
+    drive.activate(model,rows);
+    labelSupports();
+    updateMeasurements();
+    if(run.frame) camera.draw();
+  }
+  advance();
+}
+function labelIds() {
+  const shown=!!camera.showIds, en=language==="en";
+  idToggle.setAttribute("aria-pressed",String(shown));
+  idToggle.title=en ? (shown?"Hide":"Show")+" node and panel numbers" : (shown?"隐藏":"显示")+"节点和面板编号";
+  idToggle.setAttribute("aria-label",idToggle.title);
 }
 function labelContact() {
   const words=textByLanguage[language];
@@ -141,11 +529,13 @@ function labelContact() {
   contactToggle.title=usesContact()?words.disableContact:words.enableContact;
   contactToggle.setAttribute("aria-checked",String(usesContact()));
 }
-function toggleContact() {
+function setContact(enabled) {
+  if(entry || enabled===usesContact()) return;
+  drive.endTurn();
   // Discard an unfinished correction before changing its collision rules.
   // Keep the displayed pose, view and drawing intact.
   if(gesture || job || frame) finish();
-  const enabled=!usesContact();
+  if(drive.command) drive.stop();
   try {
     contact=enabled && model ? new FoldContact(model,camera.points,contactReference) : null;
   } catch {
@@ -159,6 +549,10 @@ function toggleContact() {
     try {localStorage.setItem(contactKey,enabled?"on":"off");} catch { /* Session only. */ }
   }
   labelContact();
+  if(drive.selected) {
+    if(drive.note==="contact") drive.editing=false;
+    drive.notice();drive.update();
+  }
   if(editor.active) {
     if(!enabled && editor.error==="overlap") {editor.error=null;editor.update();}
   } else showHint();
@@ -167,38 +561,49 @@ function openEditor() {
   finish();
   menu.value="custom";
   model=null;contact=null;contactReference=null;camera.model=null;camera.drawPattern=()=>editor.draw();
-  labelContact();
+  labelContact();syncResearch();
   clearPoseHistory();
-  editButton.hidden=undoButton.hidden=true;
+  editButton.hidden=undoButton.hidden=idToggle.hidden=true;
   document.getElementById("reset").hidden=true;document.getElementById("export").hidden=true;
   editor.open();
 }
-function activateModel(next,reset=false) {
+function activateModel(next,reset=false,{flat=false,keepView=false}={}) {
   // Built-in models ship an orthonormal null-space basis; the solver works on its master-node form.
   if(!next.sparse) next=next.masterForm||(next.masterForm=FoldSolver.toMasters(next));
   // Leave an invalid drawing in the editor. Each activation (including reset)
   // starts with fresh swept bounds, even if the master model was cached.
-  const initial=Float64Array.from(next.initialBeta);
+  // Both choices start from the shipped model, never a user-pinned basis.
+  // Check the whole development before changing any state or undo history.
+  const development=flatData(next);
+  const start=flat?development?.beta:next.initialBeta;
+  if(!start) return;
+  const initial=Float64Array.from(start);
   const points=FoldSolver.coordinates(next,initial);
   // Drawings have a flat reference for their convex pieces. Other models
   // can start folded. Keep that initial triangulation across switch changes.
-  const reference=next.renderPieces ? next.vertices : points;
-  const nextContact=usesContact(next) ? new FoldContact(next,points,reference) : null;
+  const original=flat?FoldSolver.coordinates(next,next.initialBeta):points;
+  const reference=next.renderPieces ? next.vertices : original;
+  // A restored research session must not validate the unrefined pose
+  // against contact before syncResearch can switch the control off.
+  const nextContact=!researchEnabled && usesContact(next) ? new FoldContact(next,points,reference) : null;
   editor.leave();camera.drawPattern=null;finish();
-  if(reset) rememberPose(initial);
+  if(reset) rememberPose(initial,contact?.checkpoint(),{force:model!==next || drive.locks.size>0 || startFlat!==flat});
   else clearPoseHistory();
+  startFlat=flat;
   model=next;contact=nextContact;contactReference=reference;
   document.getElementById("reset").hidden=false;document.getElementById("export").hidden=false;
-  editButton.hidden=undoButton.hidden=false;labelDrawingEntry();labelContact();
+  editButton.hidden=undoButton.hidden=idToggle.hidden=false;labelDrawingEntry();labelContact();
   canvas.setAttribute("aria-label",textByLanguage[language].canvas);
   fixedNodes=FoldSolver.supportNodes(model);
   rows=FoldSolver.constraints(model,null);
   beta=initial;
   camera.model=model;
   camera.points=points;
-  camera.reset();
-  delete canvas.dataset.cursor;
+  camera.frameSheet(model,original,development?.points);
   showHint();
+  syncResearch();
+  if(keepView) camera.draw();else camera.reset();
+  delete canvas.dataset.cursor;
 }
 function loadModel() {
   if (menu.value==="custom") openEditor();
@@ -212,6 +617,7 @@ function correctToward(node,target,edit) {
   for(;;) {const step=steps.next();if(step.done) return step.value;}
 }
 function* dragSteps(node,target,edit) {
+  if(entry) return false;
   const [x,y]=camera.projected[node-1];
   const dx=target[0]-x, dy=target[1]-y;
   // Snapshot both targets for this solve. Pointer events may update either
@@ -225,8 +631,17 @@ function* dragSteps(node,target,edit) {
   const delta=camera.worldDisplacement(dx,dy);
   if(second) delta.push(...camera.worldDisplacement(sx,sy));
   const action=edit || drag;
-  const input=drag.input ??= FoldSolver.dragInput(model,rows,node,second?.node);
-  if(!input.direction) return false;
+  const input=drag.input ??= FoldSolver.dragInput(model,rows,node,second?.node,researchEnabled);
+  if(!input.direction) {
+    const held=[node,second?.node].find(id=>id && !model.masterRows[id-1].index.length);
+    if(researchEnabled && held) showHint("dependent",held);
+    return false;
+  }
+  // A lock follows the last accepted panel frame, never an LM trial.
+  if(researchEnabled && drive.locks.size) {
+    input.locks=drive.controls();
+    input.pair=null;
+  }
   const axes=drag.axes ??= [
     camera.worldDisplacement(camera.scale,0),camera.worldDisplacement(0,camera.scale)
   ];
@@ -236,9 +651,31 @@ function* dragSteps(node,target,edit) {
   // original point steps. Neither path can publish an unchecked result.
   const targetIterations=8;
   const tangentAttempts=4, attempts=tangentAttempts+3;
-  for(let retry=0;retry<attempts;retry++) {
+  // Large sheets can spend hundreds of corrections on one poor prediction.
+  // Keep the full solve at the rest pose (where branches can meet). Later,
+  // budget the larger tangent steps and leave a full solve for the shortest
+  // tangent retry and the point predictions. Never publish a partial step.
+  const largeDrag=input.research && input.system.sparse && !input.system.exact && input.system.n>=120 &&
+    !second && !contact && !input.locks?.length && !input.parts;
+  const budget=largeDrag && beta.some(x=>x!==0) ? 64 : undefined;
+  // If the pointer is still at the SAME target, continue the last accepted
+  // motion with a bounded secant predictor. Discard it on a pointer change,
+  // reversal or pose change. Fall back to the tangent on any failed check.
+  const last=drag.previousStep;
+  let prediction=null;
+  if(largeDrag && last?.target===target && last.node===node && last.pose===beta) {
+    const u=x-last.x, v=y-last.y, span=Math.hypot(u,v);
+    const advance=span>minProgress?(dx*u+dy*v)/span:0;
+    if(advance>.25*distance) {
+      const ratio=Math.min(2,advance/span);
+      prediction=beta.map((a,i)=>a+ratio*(a-last.beta[i]));
+    }
+  }
+  let unresolved=false;
+  for(let retry=prediction?-1:0;retry<attempts;retry++) {
+    const extrapolate=retry<0;
     const project=retry<tangentAttempts;
-    const scale=cap*stepFactor*(project ? .1**retry : .35**(retry-tangentAttempts));
+    const scale=extrapolate?cap:cap*stepFactor*(project ? .1**retry : .35**(retry-tangentAttempts));
     let touching=false;
     try {
       // Check each candidate once, in a buffer separate from the visible mesh.
@@ -252,9 +689,12 @@ function* dragSteps(node,target,edit) {
         }
         return error;
       };
-      const accept=b=>edgeError(b)<=5e-5, valid=b=>edgeError(b)<=1e-4;
-      const solution=yield* FoldSolver.correctDrag(input,beta,delta,scale,accept,valid,
-        project ? axes : null, retry>0);
+      const accept=b=>edgeError(b)<=5e-5, valid=b=>edgeError(b)<=1e-4 &&
+        (!input.locks || FoldSolver.anglesResolved(b,input.locks));
+      const solution=extrapolate
+        ? yield* FoldSolver.correctDragSeed(input,prediction,accept,valid,false,null,32)
+        : yield* FoldSolver.correctDrag(input,beta,delta,scale,accept,valid,
+          project ? axes : null, retry>0, retry<tangentAttempts-1?budget:undefined);
       const gripError=(id,u,v,fraction)=>{
         const p0=camera.points[id-1], p1=points[id-1];
         const shift=axis=>camera.scale*((p1[0]-p0[0])*axis[0]+(p1[1]-p0[1])*axis[1]+(p1[2]-p0[2])*axis[2]);
@@ -276,7 +716,9 @@ function* dragSteps(node,target,edit) {
         // Bound the same weighted vertex motion that the predictor penalizes.
         return total*input.motionWeight<=(1.85*step*length)**2;
       };
-      if(solution.rejected || !usable(solution.beta,scale)) continue;
+      if(solution.limited || solution.rejected || !usable(solution.beta,scale)) continue;
+      if(extrapolate && distance-cursorError()<minProgress) continue;
+      if(input.locks && distance-cursorError()<1e-6) continue;
       let iterations=solution.iterations;
       let candidate=solution.beta, sliding=false, pushed=false, chain=null;
       if(contact) {
@@ -543,13 +985,15 @@ function* dragSteps(node,target,edit) {
       }
       // Opposing grips can cancel exactly apart from roundoff. Keep the
       // original pose and undo stack for sub-micropixel differences.
-      if(second && !candidate.some((v,i)=>Math.abs(v-beta[i])*camera.scale>1e-7)) return false;
+      if((second || input.locks) && !candidate.some((v,i)=>Math.abs(v-beta[i])*camera.scale>1e-7)) return false;
       if(!action.saved) action.saved=rememberPose(candidate,action.contactState);
+      if(largeDrag && drag===gesture) drag.previousStep={target,node,x,y,beta,pose:candidate};
       beta=candidate;
       camera.points=points;
+      updateMeasurements();
       drag.chain=chain;
       if(sliding) showHint(pushed?"push":"slide");
-      else if(!touching && (hintKind==="contact" || hintKind==="slide" || hintKind==="push")) showHint(gesture?"drag":"keys",node);
+      else if(!touching && (hintKind==="contact" || hintKind==="slide" || hintKind==="push" || hintKind==="unresolved")) showHint(gesture?"drag":"keys",node);
       camera.draw();
       const p=camera.projected[node-1];
       let remaining=Math.hypot(target[0]-p[0],target[1]-p[1]);
@@ -560,11 +1004,12 @@ function* dragSteps(node,target,edit) {
       return remaining>.65 && distance-remaining>minProgress;
     } catch(error) {
       if(touching) { showHint("contact"); return false; }
+      if(input.research) unresolved=true;
       // Retry with a smaller physical increment before keeping the last accepted configuration.
       if(retry===attempts-1) console.debug("LM drag step",error.message);
     }
   }
-  showHint("blocked");
+  showHint(unresolved || (input.research && measureMobility?.details?.withinTolerance===false) ? "unresolved":"blocked");
   return false;
 }
 
@@ -598,6 +1043,7 @@ function cancelCorrection() {
 }
 function clearDrag() {
   cancelCorrection();
+  if(gesture?.support) {camera.panelPreview=null;drive.hovered=null;}
   camera.secondary=null;
   gesture=null;camera.selected=null;camera.hovered=null;camera.target=null;
   camera.clearGuide();
@@ -695,6 +1141,34 @@ function endDual(e,cancel=false) {
   } else resumeGrip();
   return true;
 }
+// Keep the middle of a short crease selectable even when both endpoint
+// hit areas cover it. A direct grab at a vertex still starts a node drag.
+function onMarker(id,edge,x,y,touch,pinning=false) {
+  if(!id) return false;
+  const p=camera.projected[id-1];
+  let radius=pinning?(touch?11:7):(touch?8:5);
+  if(edge) {
+    const a=camera.projected[edge.a-1], b=camera.projected[edge.b-1];
+    radius=Math.min(radius,.32*Math.hypot(a[0]-b[0],a[1]-b[1]));
+  }
+  return Math.hypot(x-p[0],y-p[1])<radius;
+}
+// Within the node tool, tap the marker to pin it or drag a free marker
+// to fold as usual. A crease midpoint still wins over the adjacent faces.
+function supportAt(x,y,touch) {
+  const pinning=picking.has("panel");
+  const id=camera.pick(x,y,touch,!pinning);
+  const edge=picking.has("crease") ? drive.pick(x,y,touch) : null;
+  if((pinning || !fixedNodes.includes(id)) && onMarker(id,edge,x,y,touch,pinning)) return {node:id};
+  const panel=!edge && pinning ? camera.pickPanel(x,y) : null;
+  return {edge,panel};
+}
+function pickHandle(x,y,touch) {
+  const node=camera.pick(x,y,touch);
+  if(!camera.drive) return {node};
+  const edge=drive.pick(x,y,touch);
+  return edge && !onMarker(node,edge,x,y,touch) ? {node:null,edge} : {node};
+}
 function setTarget(x,y,secondary=false) {
   const grip=secondary ? gesture.second : gesture;
   const owner=secondary ? grip : camera;
@@ -705,11 +1179,14 @@ function setTarget(x,y,secondary=false) {
   queueCorrection();
 }
 canvas.addEventListener("pointerdown",e=>{
+  if(entry || drive.grip) return;
+  camera.inspected=null;
   if(gesture?.released) finish();
   const touch=e.pointerType==="touch";
   if(e.button!==0 || (gesture && !(touch && touchPoints.size))) return;
   if(gesture?.handoff) resumeGrip();
   if(gesture?.second) return; // A third finger cannot steal either grip.
+  if(drive.command) drive.stop();
   const [x,y]=localPoint(e);
   canvas.setPointerCapture(e.pointerId);
   if(touch) {
@@ -728,18 +1205,30 @@ canvas.addEventListener("pointerdown",e=>{
       return;
     }
   }
-  const node=camera.pick(x,y,touch);
   canvas.focus({preventScroll:true});
+  const hit=picking.size ? supportAt(x,y,touch) : null;
+  if(hit) {
+    camera.panelPreview=null;
+    if(!hit.node || fixedNodes.includes(hit.node)) {
+      gesture={pointer:e.pointerId,support:true,tap:true,pin:hit.node,x,y,yaw:camera.yaw,pitch:camera.pitch};
+      camera.hovered=hit.node;camera.panelPreview=hit.panel;drive.hovered=hit.edge;
+      camera.draw();return;
+    }
+  }
+  const {node,edge}=hit || pickHandle(x,y,touch);
+  const pin=hit && picking.has("panel") ? node : null;
+  drive.hovered=null;
   if(fixedNodes.includes(node)) {
     gesture={pointer:e.pointerId,fixedNode:node};
     camera.selected=null;
-    camera.hovered=node;showHint(model.fixedFace==null?"fixed":"onPanel",node);canvas.dataset.cursor="fixed";
+    camera.hovered=node;showHint(model.fixedNode===node || model.nodePins?.has(node)?"fixed":"onPanel",node);canvas.dataset.cursor="fixed";
   } else {
     const p=node?camera.projected[node-1]:[x,y];
-    gesture={pointer:e.pointerId,node,x,y,yaw:camera.yaw,pitch:camera.pitch,offset:[p[0]-x,p[1]-y],pending:false};
+    gesture={pointer:e.pointerId,node,x,y,yaw:camera.yaw,pitch:camera.pitch,offset:[p[0]-x,p[1]-y],pending:false,
+      tap:!!pin || (!!camera.drive && !node),pin,edge};
     camera.selected=node;camera.hovered=null;camera.target=null;
     canvas.dataset.cursor="drag";
-    if(node) showHint("drag",node);
+    if(node && !pin) showHint("drag",node);
   }
   camera.draw();
 });
@@ -751,9 +1240,20 @@ canvas.addEventListener("pointermove",e=>{
     return;
   }
   if(!gesture) {
-    const node=camera.pick(x,y,e.pointerType==="touch");
-    if(node===camera.hovered) return;
-    camera.hovered=node;canvas.dataset.cursor=fixedNodes.includes(node)?"fixed":node?"node":"";
+    if(picking.size) {
+      const {node,edge,panel}=supportAt(x,y,e.pointerType==="touch");
+      canvas.dataset.cursor=node?(picking.has("panel")?"panel":"node"):edge?"crease":panel?"panel":"";
+      if(camera.panelPreview!==panel || drive.hovered!==edge || camera.hovered!==node) {
+        camera.hovered=node;camera.panelPreview=panel;drive.hovered=edge;camera.draw();
+      }
+      return;
+    }
+    const {node,edge}=pickHandle(x,y,e.pointerType==="touch");
+    const cursor=edge?"crease":fixedNodes.includes(node)?"fixed":node?"node":"";
+    const inspected=camera.showIds ? camera.pickPanel(x,y) : null;
+    if(node===camera.hovered && drive.hovered===edge && camera.inspected===inspected && canvas.dataset.cursor===cursor) return;
+    camera.inspected=inspected;
+    camera.hovered=node;drive.hovered=edge;canvas.dataset.cursor=cursor;
     camera.draw();return;
   }
   if(gesture.second) {
@@ -764,6 +1264,11 @@ canvas.addEventListener("pointermove",e=>{
     return;
   }
   if(gesture.pointer!==e.pointerId) return;
+  if(gesture.tap) {
+    if(Math.hypot(x-gesture.x,y-gesture.y)<4) return;
+    gesture.tap=false;
+    if(gesture.support) {camera.panelPreview=null;camera.hovered=drive.hovered=null;}
+  }
   const anchor=gesture.fixedNode || gesture.node;
   if(anchor) {
     camera.moveGuide(anchor,x,y);
@@ -776,6 +1281,20 @@ canvas.addEventListener("pointermove",e=>{
 });
 canvas.addEventListener("pointerup",e=>{
   if(endDual(e) || endPinchTouch(e.pointerId) || gesture?.pointer!==e.pointerId) return;
+  if(gesture.tap && (gesture.support || gesture.pin)) {
+    const [x,y]=localPoint(e),pin=gesture.pin;
+    // A fast drag can deliver the final displacement only on release.
+    if(Math.hypot(x-gesture.x,y-gesture.y)<4) {
+      const {edge,panel}=pin ? {} : supportAt(x,y,e.pointerType==="touch");
+      finish();
+      if(pin) toggleSupport("node",pin);
+      else if(edge) {
+        if(!drive.toggleFixedCrease(edge)) showHint("lockFailed");
+      } else if(panel) toggleSupport("panel",panel);
+      return;
+    }
+  }
+  if(gesture.tap && gesture.edge) drive.toggle(gesture.edge);
   if(gesture.node) {
     // A quick move and release can arrive between two animation frames.
     const [x,y]=localPoint(e);
@@ -798,9 +1317,13 @@ for(const type of ["pointercancel","lostpointercapture"]) {
     if(!endDual(e,true) && !endPinchTouch(e.pointerId) && gesture?.pointer===e.pointerId) finish();
   });
 }
-window.addEventListener("blur",()=>{if (!editor.active) finish();});
+window.addEventListener("blur",()=>{drive.endTurn();if(drive.command) drive.stop();if (!editor.active) finish();});
 canvas.addEventListener("pointerleave",()=>{
-  if(!gesture && camera.hovered) {camera.hovered=null;delete canvas.dataset.cursor;camera.draw();}
+  if(!gesture && (camera.hovered || drive.hovered || camera.panelPreview || camera.inspected)) {
+    camera.panelPreview=null;
+    camera.hovered=drive.hovered=camera.inspected=null;
+    delete canvas.dataset.cursor;camera.draw();
+  }
 });
 canvas.addEventListener("wheel",e=>{
   e.preventDefault();
@@ -810,8 +1333,15 @@ canvas.addEventListener("wheel",e=>{
 },{passive:false});
 canvas.addEventListener("keydown",e=>{
   const key=e.key;
+  if(key==="Escape" && !compatibility.panel.hidden) {e.preventDefault();compatibility.close();return;}
+  if(entry) {
+    if(key==="Escape") {e.preventDefault();setResearch(false);}
+    return;
+  }
   if(!["[","]","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","+","=","-","Home","Escape"].includes(key)) return;
   if(gesture?.released) finish();
+  if(key==="Escape" && picking.size) {e.preventDefault();chooseSupport(null);return;}
+  if(key==="Escape" && drive.selected) {e.preventDefault();drive.select(null);finish();return;}
   if(gesture) return;
   e.preventDefault();
   if(key==="Escape") {finish();return;}
@@ -828,6 +1358,7 @@ canvas.addEventListener("keydown",e=>{
     const dx=key==="ArrowLeft"?-1:key==="ArrowRight"?1:0;
     const dy=key==="ArrowUp"?-1:key==="ArrowDown"?1:0;
     if(camera.selected) {
+      if(drive.command) drive.stop();
       const [x,y]=camera.projected[camera.selected-1];
       // A held arrow key is one edit, even when the OS repeats keydown.
       if(!e.repeat || arrowEdit?.key!==key || arrowEdit.node!==camera.selected)
@@ -840,7 +1371,38 @@ canvas.addEventListener("keydown",e=>{
   camera.draw();
 });
 menu.addEventListener("change",loadModel);
-contactToggle.addEventListener("click",toggleContact);
+function setResearch(enabled) {
+  if(gesture || job) finish();
+  researchEnabled=enabled;
+  if(!researchEnabled) {
+    releasePanels();
+    for(let i=poseHistory.length-1;i>=0;i--) {
+      if(poseHistory[i].lockOnly || poseHistory[i].panelOnly) poseHistory.splice(i,1);
+      else poseHistory[i].locks=[];
+    }
+    undoButton.disabled=!poseHistory.length;
+  }
+  syncResearch(enabled);
+  camera.draw();
+  try {localStorage.setItem(researchKey,researchEnabled?"on":"off");} catch { /* Session only. */ }
+}
+researchToggle.addEventListener("click",()=>setResearch(!researchEnabled));
+fixPanel.addEventListener("click",()=>chooseSupport("panel"));
+fixCrease.addEventListener("click",()=>chooseSupport("crease"));
+researchInfo.addEventListener("click",()=>{
+  researchNotes.hidden=!researchNotes.hidden;
+  if(researchNotes.hidden) clearSpectrum();
+  describeRank();
+  researchInfo.setAttribute("aria-expanded",String(!researchNotes.hidden));
+  if(drive.selected) camera.draw();
+});
+idToggle.addEventListener("click",()=>{
+  camera.showIds=!camera.showIds;
+  camera.inspected=null;
+  labelIds();
+  camera.draw();
+});
+contactToggle.addEventListener("click",()=>setContact(!usesContact()));
 editButton.addEventListener("click",openEditor);
 languageButton.addEventListener("click",()=>{
   setLanguage(language==="zh"?"en":"zh");
@@ -848,13 +1410,28 @@ languageButton.addEventListener("click",()=>{
 });
 undoButton.addEventListener("click",undoPose);
 window.addEventListener("keydown",e=>{
-  if(editor.active || e.defaultPrevented || e.isComposing || e.shiftKey || e.altKey ||
-      !(e.ctrlKey || e.metaKey) || e.key.toLowerCase()!=="z") return;
+  if(editor.active || e.defaultPrevented || e.isComposing || e.shiftKey || e.altKey) return;
+  // Tool buttons (undo, pin, group chips) may still have keyboard focus.
+  if(e.key==="Escape" && !compatibility.panel.hidden) {
+    e.preventDefault();compatibility.close();canvas.focus({preventScroll:true});return;
+  }
+  if(e.key==="Escape" && (entry || picking.size || drive.selected)) {
+    e.preventDefault();
+    if(entry) setResearch(false);
+    else if(picking.size) chooseSupport(null);
+    else {drive.select(null);finish();}
+    canvas.focus({preventScroll:true});return;
+  }
+  if(!(e.ctrlKey || e.metaKey) || e.key.toLowerCase()!=="z") return;
   if(e.target?.isContentEditable || /^(INPUT|TEXTAREA)$/.test(e.target?.tagName)) return;
   e.preventDefault();
   if(!e.repeat) undoPose();
 });
-document.getElementById("reset").addEventListener("click",()=>activateModel(model,true));
+flatStart.addEventListener("click",()=>{
+  if(!researchEnabled || !model || entry || flatStart.hidden) return;
+  activateModel(model.rootModel || model,true,{flat:true,keepView:true});
+});
+document.getElementById("reset").addEventListener("click",()=>activateModel(model.rootModel || model,true,{flat:startFlat}));
 document.getElementById("export").addEventListener("click",()=>{
   const file={file_spec:1.2,file_creator:"Fold Atlas",file_title:menu.selectedOptions[0].textContent,
     frame_classes:["foldedForm"],frame_unit:"unit",vertices_coords:camera.points,
@@ -868,6 +1445,7 @@ document.getElementById("export").addEventListener("click",()=>{
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 let savedLanguage="zh";
+try {researchEnabled=localStorage.getItem(researchKey)==="on";} catch { /* Default off. */ }
 try {contactEnabled=localStorage.getItem(contactKey)==="on";} catch { /* Default off. */ }
 try {savedLanguage=localStorage.getItem("fold-atlas-language") || localStorage.getItem("foldlab-language") || "zh";} catch { /* Use Chinese by default. */ }
 setLanguage(savedLanguage);

@@ -250,16 +250,17 @@ function studio(storage,clockStep=15,hash="") {
       change(value) { this.value=value; for (const f of listeners.change||[]) f(); },
       click() { for (const f of listeners.click||[]) f(); },
       pointer(type,x,y,pointerId=1,pointerType="mouse") {
-        for (const f of listeners[type]||[]) f({button:0,pointerId,pointerType,clientX:x,clientY:y});
+        for (const f of listeners[type]||[]) f({button:0,pointerId,pointerType,clientX:x,clientY:y,preventDefault:noop});
       },
       clientWidth:1440,clientHeight:900,getBoundingClientRect:()=>({left:0,top:0}),
       dataset:{},style:{},elements:{x:{},y:{}},parentElement:{classList:{add:noop,remove:noop}},
-      focus:noop,setPointerCapture:noop,releasePointerCapture:noop,hasPointerCapture:()=>true,
+      focus:noop,select:noop,appendChild:noop,setPointerCapture:noop,releasePointerCapture:noop,hasPointerCapture:()=>true,
       getContext:()=>ctx,querySelector:()=>label,querySelectorAll:()=>[],toggleAttribute:noop,
       getAttribute:k=>attrs[k]??"",setAttribute:(k,v)=>{attrs[k]=v;}
     };
   }
   const doc={getElementById:id=>nodes[id]??=element(),querySelector:element,createElement:element,documentElement:{}};
+  doc.getElementById("research-notes").hidden=true;
   Object.assign(doc.getElementById("model"),{options:[],value:"tray"});
   const win=element();
   let seq=0, time=0;
@@ -284,6 +285,1852 @@ function contactStudio() {
   return app;
 }
 
+function driveStudio(name="tray") {
+  const app=studio(null,.025), {canvas,camera,nodes}=app;
+  app.activateModel(models[name]);
+  nodes["research-toggle"].click();
+  function settle() {
+    for(let n=0;app.frames.size && n<500;n++) app.tick();
+    assert.equal(app.frames.size,0);
+  }
+  function select(i) {
+    const d=camera.drive,edge=d.edges[i], a=camera.projected[edge.a-1], b=camera.projected[edge.b-1];
+    const x=(a[0]+b[0])/2,y=(a[1]+b[1])/2;
+    canvas.pointer("pointerdown",x,y);
+    canvas.pointer("pointerup",x,y);
+    assert.equal(d.selected?.id,edge.id);
+  }
+  function aim(degrees,lock=false) {
+    const d=camera.drive;
+    d.field.value=String(degrees);d.submit(lock);
+    settle();
+  }
+  return {...app,select,settle,aim,drive:camera.drive};
+}
+
+function turn(d,pointerType="mouse") {
+  const el=d.circle;
+  el.getBoundingClientRect=()=>({left:11,top:24,width:128,height:128});
+  return (event,a,id=7)=>el.pointer("pointer"+event,75+50*Math.cos(rad(a)),88-50*Math.sin(rad(a)),id,pointerType);
+}
+const angleNear=(a,b)=>assert.ok(Math.abs(a-b)<1e-7,a+" vs "+b);
+
+test("a fixed angle circle changes the pose, preserves camera independence and makes one undo edit",()=>{
+  const {canvas,camera,nodes,select,drive:d,settle}=driveStudio();
+  const before=camera.points;
+  select(0);
+  assert.equal(camera.points,before);
+  assert.equal(d.form.hidden,false);
+  const move=turn(d);
+  const arm=()=>d.arm.getAttribute("transform");
+  const initial=arm();
+  for(const pitch of [-1,0,1.4]) {
+    camera.yaw+=.84;camera.pitch=pitch;camera.draw();
+    assert.equal(arm(),initial);
+  }
+  move("down",28);move("move",40);
+  assert.equal(d.circle.getAttribute("aria-valuenow"),"40");
+  assert.equal(d.current.textContent,"28°");
+  settle();
+  move("move",90);settle();
+  angleNear(d.angle,90);
+  angleNear(Number(arm().slice(7,-1)),-90);
+  move("up",115);settle();
+  angleNear(d.angle,115);
+  assert.equal(d.grip,null);
+  nodes.undo.click();
+  assert.deepEqual(camera.points,before);
+  assert.ok(nodes.undo.disabled);
+  const ids=d.edges;
+  nodes["research-toggle"].click();
+  assert.equal(camera.drive,null);assert.equal(d.form.hidden,true);
+  const edge=ids[0], a0=camera.projected[edge.a-1],b0=camera.projected[edge.b-1];
+  for(const type of ["pointerdown","pointerup"]) canvas.pointer(type,(a0[0]+b0[0])/2,(a0[1]+b0[1])/2);
+  assert.equal(d.form.hidden,true);
+});
+
+test("P154–P158 accepts input and a continuous mountain turn without flattening other folds",()=>{
+  const app=driveStudio("checker"),{camera,aim,settle,nodes}=app, m=models.checker;
+  // Two independent, parallel folds on the 12 × 12 sheet. The support
+  // and the second fold must survive a full turn on the first crease.
+  const a=rad(-.411), b=rad(1.35);
+  const pose=m.vertices.map(([x,y])=>{
+    const u=Math.max(0,y-2), v=Math.max(0,y-2.5);
+    return [x,y-u+(u-v)*Math.cos(a)+v*Math.cos(a+b),(u-v)*Math.sin(a)+v*Math.sin(a+b)];
+  });
+  app.activateModel({...m,initialBeta:S.displacements(m,pose)});settle();
+  const d=camera.drive;
+  app.select(d.edges.findIndex(h=>h.a===154 && h.b===158));
+  angleNear(d.angle,-.411);
+  aim(-5);angleNear(d.angle,-5);
+  const before=camera.points, move=turn(d);
+  move("down",-5);
+  for (const goal of [-5.25,-5.5,-5.1,-5.75,-45,-120,-179.75,-180,-180.25,-185]) {
+    move("move",goal);settle();
+    assert.equal(d.note,"");
+    angleNear(d.angle,goal< -180?goal+360:goal);
+  }
+  move("up",-185);settle();
+  const other=d.edges.find(h=>[h.a,h.b].every(i=>m.vertices[i-1][1]===2.5));
+  d.select(other);
+  angleNear(d.angle,1.35);
+  nodes.undo.click();settle();
+  assert.deepEqual(camera.points,before);
+});
+
+function mountainChecker() {
+  const app=driveStudio("checker"), {camera,settle}=app, m=models.checker;
+  const initial=-174.512738668;
+  // Three parallel folds, with the driven edge on the middle line.
+  const pose=m.vertices.map(([x,y])=>{
+    let u=x,z=0,t=0;
+    for (const [line,angle] of [[1.75,-79.707],[2,initial],[2.25,-98.456]]) {
+      const dx=Math.max(0,x-line), next=t+rad(angle);
+      u+=dx*(Math.cos(next)-Math.cos(t));
+      z+=dx*(Math.sin(next)-Math.sin(t));
+      t=next;
+    }
+    return [u,y,z];
+  });
+  app.activateModel({...m,initialBeta:S.displacements(m,pose)});settle();
+  const d=camera.drive, before=camera.points;
+  d.select(d.edges.find(h=>h.a===130 && h.b===141));
+  angleNear(d.angle,initial);
+  return {...app,d,before,initial,m};
+}
+
+test("P130–P141 crosses the mountain endpoint on a quick checker drag, including after a rejected correction",()=>{
+  const app=mountainChecker(), {d,before,initial,m,camera,settle,nodes}=app;
+  const move=turn(d);
+  move("down",initial);move("move",-175.1);settle();
+  angleNear(d.angle,-175.1);
+  const accepted=camera.points;
+  move("move",-179.95);
+  // Simulate a failed incoming predictor. The retry must start from
+  // the accepted geometry, with no intermediate undo entry or alert.
+  d.command.stepGoal=d.command.goal;
+  d.command.steps=(function*(){return {stopped:"incompatible"};})();
+  app.tick();assert.equal(camera.points,accepted);
+  settle();angleNear(d.angle,-179.95);assert.equal(d.note,"");
+  move("move",-235);
+  app.tick();angleNear(d.angle,-180);
+  app.tick();angleNear(d.angle,165);
+  move("up",-294.5);settle();
+  angleNear(d.angle,65.5);assert.equal(d.note,"");
+  const meter=S.mobilityMeter(d.model,d.rows,{live:true});
+  assert.equal(+nodes["mobility-value"].textContent,meter(camera.points));
+  assert.ok(meter.details.withinTolerance);
+  for (const i of S.supportNodes(d.model)) assert.deepEqual(camera.points[i-1],before[i-1]);
+  const other=d.edges.find(h=>[h.a,h.b].every(i=>m.vertices[i-1][0]===2.25));
+  d.select(other);angleNear(d.angle,-98.456);
+  nodes.undo.click();settle();assert.deepEqual(camera.points,before);
+});
+
+test("re-grabbing the P130–P141 dot keeps its pending goal across the signed cut",()=>{
+  for (const partial of [false,true]) {
+    const {d,before,initial,camera,settle,nodes,tick}=mountainChecker(), move=turn(d);
+    move("down",initial);move("up",-183);
+    if (partial) {tick();angleNear(d.angle,-180);}
+    const atGrab=camera.points;
+    assert.equal(+d.circle.getAttribute("aria-valuenow"),177);
+    move("down",-183);move("up",-185);
+    angleNear(d.command.goal,-185);
+    settle();angleNear(d.angle,175);assert.equal(d.note,"");
+    nodes.undo.click();settle();assert.deepEqual(camera.points,atGrab);
+    if (partial) {nodes.undo.click();settle();}
+    assert.deepEqual(camera.points,before);
+  }
+});
+
+test("a numerical stop leaves the next same-direction pointer sample active",()=>{
+  const {drive:d,select,settle,camera,nodes}=driveStudio();
+  select(0);
+  const before=camera.points, move=turn(d);
+  move("down",28);move("move",31);
+  d.command.stepGoal=d.command.goal;
+  d.command.steps=(function*(){return {stopped:"incompatible"};})();
+  settle();assert.equal(d.note,"incompatible");assert.equal(camera.points,before);
+  move("move",36);settle();
+  angleNear(d.angle,33);assert.equal(d.note,"");
+  move("up",36);settle();
+  nodes.undo.click();assert.deepEqual(camera.points,before);
+});
+
+test("a failed numerical step reports the last angle without declaring the target unreachable",()=>{
+  const {drive:d,select,settle,camera}=driveStudio();
+  select(0);
+  const before=camera.points;
+  d.start(55);
+  d.command.stepGoal=d.command.goal;
+  d.command.steps=(function*(){return {stopped:"incompatible"};})();
+  settle();
+  assert.equal(d.note,"incompatible");
+  assert.equal(camera.points,before);
+  assert.equal(Number(d.field.value),55);
+  assert.match(d.message.textContent,/28°/);
+  assert.doesNotMatch(d.message.textContent,/无法到达/);
+  d.language(true);
+  assert.match(d.message.textContent,/28°/);
+  assert.doesNotMatch(d.message.textContent,/cannot reach/i);
+});
+
+test("mouse and touch can cross either signed endpoint, settle mid-drag and undo once",()=>{
+  for(const sign of [1,-1]) {
+    const {drive:d,aim,select,settle,nodes,camera}=driveStudio();
+    select(0);aim(sign*175);
+    const move=turn(d,sign>0?"mouse":"touch"),before=camera.points;
+    move("down",sign*175);move("move",sign*179);settle();
+    move("move",-sign*179);
+    angleNear(d.command.goal,181*sign);
+    assert.equal(+d.field.value,-179*sign);
+    settle();
+    angleNear(d.angle,-179*sign);
+    move("move",-sign*170);settle();
+    move("up",-sign*160);settle();
+    angleNear(d.angle,-160*sign);
+    assert.equal(d.note,"");assert.ok(!d.less.disabled && !d.more.disabled);
+    d.toggleLock();settle();
+    angleNear(d.locks.get(d.selected.id).angle,-160*sign);
+    nodes.undo.click();nodes.undo.click();
+    assert.deepEqual(camera.points,before);
+    angleNear(d.angle,175*sign);
+    d.nudge(sign);settle();angleNear(d.angle,180*sign);
+    d.nudge(sign);settle();angleNear(d.angle,-175*sign);
+  }
+});
+
+test("linked drives stay equal across the cut even if a different crease reaches it first",()=>{
+  const {drive:d,select,aim,settle,nodes,camera}=driveStudio();
+  select(0);d.toggle(d.edges[3]);
+  aim(135);
+  const before=camera.points,move=turn(d);
+  const angles=()=>d.selection.map(h=>Math.round(d.readings.get(h.id)));
+  assert.deepEqual(angles(),[135,171]);
+  move("down",135);move("move",155);settle();
+  assert.deepEqual(angles(),[155,-169]);
+  move("move",-175);settle();
+  assert.deepEqual(angles(),[-175,-139]);
+  move("move",177);settle();
+  assert.deepEqual(angles(),[177,-147]);
+  move("up",170);settle();
+  assert.deepEqual(angles(),[170,-154]);
+  nodes.undo.click();
+  assert.deepEqual(camera.points,before);assert.deepEqual(angles(),[135,171]);
+});
+
+test("contact clips a circle drag at either end, preserving the reached angle for locking",()=>{
+  for(const sign of [1,-1]) {
+    const {drive:d,select,toggle,aim,settle}=driveStudio();
+    select(0);toggle.click();aim(170*sign);
+    const move=turn(d);
+    move("down",d.angle);move("move",-171*sign);
+    assert.equal(d.command.goal,180*sign);
+    move("up",-169*sign);settle();
+    assert.equal(d.note,"contact");assert.ok(175<sign*d.angle && sign*d.angle<180);
+    angleNear(+d.circle.getAttribute("aria-valuenow"),Number(d.format(d.angle)));
+    const held=d.angle;
+    d.toggleLock();settle();
+    angleNear(d.locks.get(d.selected.id).angle,held);
+    assert.equal(d.form.dataset.kind,"locked");
+    move("down",held);move("up",120*sign);
+    assert.ok(!d.grip && !d.command);
+  }
+});
+
+test("a blocked circle drag idles until reversal and leaves contact immediately on the same gesture",()=>{
+  const {drive:d,select,toggle,aim,settle,frames,guard,nodes,camera}=driveStudio();
+  select(0);toggle.click();aim(167);
+  const move=turn(d),before=camera.points;
+  move("down",167);move("move",-160);settle();
+  const reached=d.angle,point=camera.points;
+  assert.equal(d.note,"contact");
+  let sweeps=0;
+  const g=guard(),limit=g.limit.bind(g);
+  g.limit=function*(...args){sweeps++;return yield* limit(...args);};
+  for (const phase of [-150,-140,-120]) {
+    move("move",phase);
+    assert.equal(frames.size,0);
+  }
+  assert.equal(sweeps,0);assert.equal(camera.points,point);
+  move("move",-124);settle();angleNear(d.angle,reached-4);
+  assert.equal(d.note,"");assert.ok(sweeps>0);
+  move("up",-124);settle();nodes.undo.click();
+  assert.deepEqual(camera.points,before);
+});
+
+test("all driven creases share a color and weight, distinct from locks and fixed creases",()=>{
+  const {drive:d,select,aim,camera,settle}=driveStudio();
+  select(0);aim(-10);d.toggle(d.edges[1]);
+  const paints=[];
+  d.stroke=(_,segment,color,width)=>{if(color!=="#fffefa") paints.push([color,width]);};
+  camera.draw();
+  const {control,locked,fixed}=d.constructor;
+  assert.equal(new Set([control,locked,fixed]).size,3);
+  assert.equal(fixed,camera.constructor.fixedColor);
+  assert.equal(fixed,"#856c42");
+  assert.equal(locked,"#000000");
+  assert.deepEqual(paints,[[control,3.25],[control,3.25]]);
+  assert.ok(d.groupLabels.every(({button})=>/^P\d+–P\d+ · /.test(button.textContent)));
+  assert.equal(d.form.dataset.kind,"control");
+  d.toggleLock();settle();paints.length=0;camera.draw();
+  assert.deepEqual(paints,[[locked,3],[locked,3]]);
+  assert.equal(d.form.dataset.kind,"locked");
+  d.toggleFixedCrease(d.edges[0]);paints.length=0;camera.draw();
+  assert.deepEqual(paints,[[fixed,3],[locked,3]]);
+});
+
+test("a cancelled turn, a stray finger and the undefined centre cannot inject a rotation",()=>{
+  const {drive:d,select,nodes,settle,camera}=driveStudio();
+  select(0);
+  const move=turn(d,"touch"),before=camera.points;
+  move("down",150);assert.ok(!d.grip);
+  move("down",28);move("move",60,8);move("up",60,8);
+  assert.ok(d.grip && !d.command);
+  d.circle.pointer("pointermove",75,88,7,"touch");
+  move("move",-140);assert.ok(!d.command);
+  move("move",-120);assert.ok(d.command);
+  move("cancel",-120);settle();
+  assert.ok(!d.command && !d.grip && nodes.undo.disabled);
+  assert.equal(camera.points,before);
+  d.circle.keydown({key:"Home",preventDefault(){}});settle();
+  assert.equal(d.angle,0);assert.equal(d.arm.getAttribute("transform"),"rotate(0)");
+  d.circle.keydown({key:"ArrowLeft",preventDefault(){}});settle();
+  angleNear(d.angle,-5);
+});
+
+test("a reversed pointer does not publish a pending correction in the previous direction",()=>{
+  const app=studio(), {camera,nodes}=app;
+  nodes["research-toggle"].click();
+  const d=camera.drive;
+  d.select(d.edges[0]);
+  const move=turn(d);
+  move("down",28);move("move",70);
+  app.tick();
+  assert.ok(d.command?.steps);
+  move("move",5);
+  assert.equal(d.form.dataset.turn,"-1");
+  assert.ok(Number(d.field.value)<28);
+  move("up",5);
+  for(let i=0;i<500 && app.frames.size;i++) {
+    const before=d.angle;
+    app.tick();
+    assert.ok(d.angle<=before+1e-8);
+  }
+  assert.equal(app.frames.size,0);angleNear(d.angle,5);
+});
+
+test("the flat start icon and label precede the two support buttons without a default selector",()=>{
+  const html=read("index.html");
+  assert.doesNotMatch(html,/id="initial-(?:state|default)"|默认初态/);
+  const supports=html.match(/<div id="panel-supports">([\s\S]*?)<\/div>/)[1];
+  assert.deepEqual([...supports.matchAll(/<button [^>]*id="([^"]+)"/g)].map(m=>m[1]),
+    ["initial-flat","fix-panel","fix-crease"]);
+  const flat=supports.split("</button>")[0];
+  assert.match(flat,/<svg [^>]*aria-hidden="true"[\s\S]*?<\/svg>\s*<span>平坦初态<\/span>/);
+});
+
+test("the waterbomb flat start initializes the singularity, resets deliberately and keeps analysis on demand",()=>{
+  const app=driveStudio("waterbomb"),{camera,nodes,settle}=app;
+  settle();
+  const flat=nodes["initial-flat"];
+  const count=()=>nodes["mobility-value"].textContent;
+  const analyze=()=>{
+    nodes["second-order"].click();settle();
+    return ["count","third","fourth"].map(k=>nodes["compat-"+k].textContent);
+  };
+  const active=b=>b.getAttribute("aria-pressed")==="true";
+  assert.ok(!flat.hidden && !flat.disabled && !active(flat));
+  assert.equal(flat.querySelector("span").textContent,"平坦初态");
+  assert.match(flat.title,/恢复模型的初始约束/);
+  const initial=camera.points.map(p=>p.slice());
+  assert.equal(count(),"3");
+  assert.deepEqual(analyze(),["0","0","0"]);
+  assert.match(nodes["compat-results"].title,/满行秩.*左零空间.*3/);
+  camera.yaw-=.37;camera.pitch=.8;camera.zoom=1.29;camera.draw();
+  const view=()=>[camera.yaw,camera.pitch,camera.zoom],before=view();
+  flat.click();settle();
+  assert.ok(active(flat));
+  assert.deepEqual(view(),before);
+  assert.ok(nodes["compat-panel"].hidden);
+  assert.equal(count(),"4");
+  assert.deepEqual(camera.points,camera.model.vertices);
+  assert.equal(camera.model.fixedFace,1);
+  assert.deepEqual(analyze(),["1","—","—"]);
+  assert.equal(nodes["compat-results"].title,"");
+  nodes.language.click();
+  assert.equal(flat.querySelector("span").textContent,"Flat");
+  assert.match(flat.title,/original supports/);
+  nodes.undo.click();settle();
+  assert.ok(!active(flat));
+  assert.deepEqual(camera.points,initial);
+  assert.equal(count(),"3");
+  flat.click();settle();
+  const d=camera.drive;
+  d.select(d.edges[1]);d.toggleLock();settle();
+  assert.equal(d.locks.size,1);
+  nodes.reset.click();settle();
+  assert.equal(d.locks.size,0);
+  assert.ok(active(flat));
+  assert.equal(count(),"4");
+  nodes["research-toggle"].click();
+  nodes.reset.click();settle();
+  nodes["research-toggle"].click();settle();
+  assert.equal(count(),"3");assert.ok(!active(flat));
+  assert.deepEqual(camera.points,initial);
+});
+
+test("a new flat initial condition restores factory supports and clears drives, holds, contact and pending counts",()=>{
+  const app=driveStudio(),{camera,drive:d,nodes,toggle,guard,settle}=app;
+  const root=camera.model;
+  pickSupport(app,"fix-panel",1);
+  pickSupport(app,"fix-panel",3);
+  assert.equal(camera.model.fixedFace,null);
+  assert.deepEqual([...camera.model.fixedPanels],[3]);
+  d.select(d.edges[0]);d.toggleLock();settle();
+  assert.ok(d.toggleFixedCrease(d.edges[2]));
+  d.select(d.edges[1]);d.toggle(d.edges[3]);
+  assert.equal(d.selection.length,2);assert.equal(d.locks.size,2);
+  toggle.click();assert.ok(guard());
+  nodes["show-ids"].click();
+  nodes["second-order"].click();
+  assert.equal(nodes["compat-panel"].hidden,false);
+  const old=camera.points;
+  nodes["initial-flat"].click();settle();
+  assert.equal(camera.model,root);
+  assert.equal(d.selection.length,0);assert.equal(d.locks.size,0);
+  assert.ok(d.form.hidden && camera.showIds && nodes["compat-panel"].hidden && !guard());
+  assert.equal(camera.model.fixedFace,root.fixedFace);
+  assert.deepEqual([...camera.fixed],root.faces[root.fixedFace-1]);
+  assert.deepEqual(camera.points,root.vertices);
+  assert.equal(nodes["mobility-value"].textContent,"4");
+  nodes.undo.click();settle();
+  assert.deepEqual(camera.points,old);
+  assert.equal(camera.model.fixedFace,null);
+  assert.deepEqual([...camera.model.fixedPanels],[3]);
+  assert.equal(d.locks.size,2);assert.equal(d.fixedCreases().length,1);
+  nodes["fix-panel"].click();nodes["fix-crease"].click();
+  nodes["initial-flat"].click();settle();
+  for (const name of ["fix-panel","fix-crease"]) assert.equal(nodes[name].getAttribute("aria-pressed"),"false");
+  assert.equal(nodes["initial-flat"].getAttribute("aria-pressed"),"true");
+});
+
+test("only unfoldable sheets offer an alternative start; a different example starts with its own original configuration",()=>{
+  const app=driveStudio("waterbomb"), {nodes,camera,settle}=app;settle();
+  nodes["initial-flat"].click();settle();
+  nodes.model.change("eggbox");settle();
+  const original=camera.points;
+  assert.ok(nodes["initial-flat"].hidden && nodes["initial-flat"].disabled);
+  nodes["initial-flat"].click();settle();
+  assert.equal(camera.points,original);assert.ok(nodes.undo.disabled);
+  nodes.model.change("resch");settle();
+  assert.ok(!nodes["initial-flat"].hidden);
+  assert.equal(nodes["initial-flat"].getAttribute("aria-pressed"),"false");
+  nodes["initial-flat"].click();settle();
+  assert.deepEqual([...camera.fixed],[11]);
+  assert.ok(camera.points.every(p=>Math.abs(p[2])<1e-12));
+  nodes["research-toggle"].click();
+  assert.ok(nodes["initial-flat"].hidden);
+  nodes.reset.click();settle();
+  assert.ok(camera.points.some(p=>Math.abs(p[2])>.1));
+});
+
+test("a drawn sheet can be reinitialized flat while a crease correction is suspended",()=>{
+  const app=studio(),{camera,nodes,frames}=app;
+  app.activateModel(C.build({outline:[[0,0],[2,0],[2,1],[0,1]],creases:[[[1,0],[1,1]]]}));
+  nodes["research-toggle"].click();settleEntry(app);
+  const d=camera.drive;d.select(d.edges[0]);d.start(80,true);app.tick();
+  assert.ok(d.command && frames.size);
+  nodes["initial-flat"].click();settleEntry(app);
+  assert.deepEqual(camera.points,camera.model.vertices);
+  assert.ok(d.form.hidden && !d.command && !d.locks.size && !frames.size);
+  assert.equal(nodes["mobility-value"].textContent,"1");
+});
+
+test("the ID toggle labels visible nodes and face owners, follows the camera and leaves picking intact",()=>{
+  const {nodes,camera,select,drive:d,canvas,aim}=driveStudio();
+  const icon=read("index.html").match(/<button id="show-ids"[^>]*>([\s\S]*?)<\/button>/)[1];
+  assert.match(icon,/<text [^>]*>P3<\/text>[\s\S]*class="id-slash"/);
+  const ctx=canvas.getContext("2d"), labels=new Map(), toggle=nodes["show-ids"];
+  ctx.fillText=(s,x,y)=>{
+    if(!/^[PF]\d+$/.test(s)) return;
+    labels.set(s,[x,y]);
+  };
+  assert.equal(toggle.getAttribute("aria-pressed"),"false");
+  camera.draw();assert.equal(labels.size,0);
+  select(0);
+  const before=camera.points;
+  toggle.click();
+  assert.equal(toggle.getAttribute("aria-pressed"),"true");
+  assert.equal(toggle.title,"隐藏节点和面板编号");
+  assert.equal(camera.points,before);assert.ok(nodes.undo.disabled);
+  const a=d.selected.a,b=d.selected.b;
+  assert.equal(d.name.textContent,"P"+a+"–P"+b);
+  assert.ok(labels.has("P"+a) && labels.has("P"+b));
+  assert.ok(labels.has("F1"));
+  for(const [name,[x,y]] of labels) {
+    const id=Number(name.slice(1));
+    if(name[0]==="F") assert.equal(camera.pickPanel(x,y),id);
+    else {
+      assert.ok(camera.visible[id-1]);
+      const [u,v]=camera.projected[id-1];
+      assert.ok(Math.hypot(u-x,v-y)<28);
+    }
+  }
+  const first=labels.get("P"+a);
+  labels.clear();camera.yaw+=.5;camera.draw();
+  assert.notDeepEqual(labels.get("P"+a),first);
+  aim(40);angleNear(d.angle,40);
+  nodes.language.click();assert.equal(toggle.title,"Hide node and panel numbers");
+  labels.clear();toggle.click();assert.equal(labels.size,0);
+  assert.equal(toggle.getAttribute("aria-pressed"),"false");
+  assert.equal(toggle.title,"Show node and panel numbers");
+  nodes["research-toggle"].click();
+  toggle.click();assert.ok(labels.has("F1"));
+});
+
+test("busy meshes keep both ID types and prioritize an otherwise skipped visible panel",()=>{
+  const app=studio(),{camera,canvas,nodes}=app;
+  canvas.clientWidth=1000;canvas.clientHeight=700;
+  nodes.model.change("checker");
+  const ctx=canvas.getContext("2d"),labels=new Set();
+  ctx.fillText=s=>{if(/^[PF]\d+$/.test(s)) labels.add(s);};
+  const marked=prefix=>[...labels].filter(s=>s[0]===prefix).length;
+  nodes["show-ids"].click();
+  assert.ok(marked("P") && marked("F"));
+  const p=camera.panels.find(f=>!labels.has("F"+f.patch.owner));
+  assert.ok(p);
+  const [x,y]=[0,1].map(k=>p.screen.reduce((sum,q)=>sum+q[k],0)/p.screen.length);
+  const before=camera.points;
+  labels.clear();canvas.pointer("pointermove",x,y);
+  assert.ok(labels.has("F"+p.patch.owner),"hovered F"+p.patch.owner);
+  assert.equal(camera.points,before);assert.ok(nodes.undo.disabled);
+  canvas.pointer("pointerleave",0,0);
+  assert.equal(camera.inspected,null);
+  labels.clear();nodes.model.change("cloth");
+  assert.ok(marked("P") && marked("F"));
+  const suppressed=camera.panels.filter(f=>!labels.has("F"+f.patch.owner));
+  // At this zoom the hovered handle can be wider than the whole triangle.
+  for (const f of suppressed.slice(0,12)) {
+    const mid=[0,1].map(k=>f.screen.reduce((sum,q)=>sum+q[k],0)/f.screen.length);
+    const id=camera.pickPanel(...mid);
+    labels.clear();canvas.pointer("pointermove",...mid);
+    assert.ok(labels.has("F"+id),"small face F"+id);
+  }
+  canvas.pointer("pointerleave",0,0);
+  labels.clear();nodes["show-ids"].click();
+  assert.equal(labels.size,0);
+});
+
+test("the same sheet keeps its scale, orientation and support pixels across mode and flat changes",()=>{
+  const app=studio(undefined,.01),{canvas,camera,nodes}=app;
+  for(const [key,w,h] of [
+    ["checker",1280,720],["waterbomb",960,600],["stack",1440,900],["cloth",390,844],
+    ["tray",568,320],["crane",320,568],["resch",820,920],["eggbox",667,375]
+  ]) {
+    canvas.clientWidth=w;canvas.clientHeight=h;
+    nodes.model.change(key);
+    const anchor=S.supportNodes(camera.model);
+    const snapshot=()=>({
+      yaw:camera.yaw,pitch:camera.pitch,zoom:camera.zoom,scale:camera.scale,
+      pixels:anchor.map(id=>camera.projected[id-1].slice(0,2)),
+      displacement:camera.worldDisplacement(12,-7)
+    });
+    const original=snapshot();
+    app.key("ArrowLeft");app.key("ArrowDown");canvas.wheel(-1);
+    const manual=snapshot();
+    assert.notEqual(manual.scale,original.scale);
+    const click=id=>{
+      nodes[id].click();
+      assert.deepEqual(snapshot(),manual,key+" "+id+" start");
+      settleEntry(app);
+      assert.deepEqual(snapshot(),manual,key+" "+id+" settled");
+    };
+    click("research-toggle");
+    const calibrated=camera.points;
+    if(key!=="eggbox") {
+      assert.ok(!nodes["initial-flat"].disabled);
+      click("initial-flat");
+      if(key==="checker" || key==="crane") assert.deepEqual(camera.points,calibrated);
+      if(key==="waterbomb" || key==="stack") assert.notDeepEqual(camera.points,calibrated);
+      click("undo");
+      assert.deepEqual(camera.points,calibrated);
+      click("initial-flat");
+    }
+    click("research-toggle");
+    click("research-toggle");
+    click("research-toggle");
+    app.key("Home");
+    assert.deepEqual(snapshot(),original,key+" Home");
+  }
+});
+
+test("flat startup uses the same camera with restored research, resized canvas and re-pinned panels",()=>{
+  const app=driveStudio("tray"),{canvas,camera,nodes,settle}=app;
+  settle();
+  canvas.clientWidth=1024;canvas.clientHeight=768;camera.draw();
+  const before=camera.projected,scale=camera.scale;
+  const restored=studio({getItem:k=>k==="foldatlas-research"?"on":null,setItem(){}},.01);
+  restored.canvas.clientWidth=1024;restored.canvas.clientHeight=768;
+  restored.nodes.model.change("tray");settleEntry(restored);
+  assert.equal(restored.nodes["research-panel"].hidden,false);
+  assert.deepEqual(restored.camera.projected,before);
+  pickSupport(app,"fix-panel",1);
+  pickSupport(app,"fix-panel",3);
+  assert.deepEqual(camera.projected,before);
+  assert.equal(camera.scale,scale);
+  nodes["initial-flat"].click();settle();
+  assert.equal(camera.scale,scale);
+  const flat=camera.projected;
+  canvas.clientWidth=390;canvas.clientHeight=844;camera.draw();
+  const narrow=camera.projected;
+  nodes["research-toggle"].click();settle();
+  assert.deepEqual(camera.projected,narrow);
+  canvas.clientWidth=1024;canvas.clientHeight=768;camera.draw();
+  assert.deepEqual(camera.projected,flat);
+  nodes["research-toggle"].click();settle();
+  assert.deepEqual(camera.projected,flat);
+});
+
+test("flat diagrams clear the research controls at their ordinary desktop scale",()=>{
+  const {canvas,camera,nodes,settle}=driveStudio("checker");
+  for(const key of ["checker","crane"]) {
+    nodes.model.change(key);settle();
+    for(const [w,h] of [[960,600],[1000,800],[1280,720],[1440,900]]) {
+      canvas.clientWidth=w;canvas.clientHeight=h;camera.reset();
+      const original=camera.projected;
+      const panelRight=.03*w+288;
+      for(const [x,y] of original) {
+        assert.ok(x>panelRight+3 || y>338,key+" under controls at "+w+"x"+h);
+        assert.ok(y<=h-59,key+" under footer at "+w+"x"+h);
+      }
+      nodes["initial-flat"].click();settle();
+      assert.deepEqual(camera.projected,original);
+      nodes["research-toggle"].click();settle();
+      assert.deepEqual(camera.projected,original);
+      nodes["research-toggle"].click();settle();
+    }
+  }
+});
+
+test("phone research framing stays stable during selection, lock, camera reset and ID changes",()=>{
+  const {canvas,camera,nodes,drive:d,settle}=driveStudio();
+  for(const [w,h] of [[320,568],[390,844],[568,320],[667,375],[820,820]]) {
+    canvas.clientWidth=w;canvas.clientHeight=h;camera.reset();
+    const before=camera.projected;
+    d.select(d.edges[0]);d.toggle(d.edges[3]);nodes["show-ids"].click();
+    assert.deepEqual(camera.projected,before);
+    for (const [x,y] of before) {
+      if(h<=500) assert.ok(x>218 && x<w-208,w+" "+x);
+      else assert.ok(y>100+Math.min(.25*h,222) && y<h-(w<375?122:138),h+" "+y);
+    }
+    d.toggleLock();settle();
+    assert.deepEqual(camera.projected,before);
+    d.toggleLock();settle();d.select(null);
+    assert.deepEqual(camera.projected,before);
+  }
+});
+
+test("the developed sheet fits between the count panel and the angle controls at initial zoom",()=>{
+  for(const key of ["waterbomb","stack","cloth"]) {
+    const {canvas,camera,nodes,settle}=driveStudio(key);
+    settle();
+    nodes["initial-flat"].click();settle();
+    assert.equal(nodes["initial-flat"].getAttribute("aria-pressed"),"true");
+    for(const [w,h,left,right,top,bottom] of [
+      [320,568,0,0,308,118], [390,844,0,0,421,145], [768,1024,0,0,438,155],
+      [540,540,221,208,0,0], [568,320,225,208,0,0], [667,375,228,208,0,0],
+      [960,600,317,293,0,45], [1280,720,327,303,0,45]
+    ]) {
+      canvas.clientWidth=w;canvas.clientHeight=h;
+      camera.reset();
+      for(const [x,y] of camera.projected)
+        assert.ok(x>left && x<w-right && y>top && y<h-bottom,key+" "+w+"x"+h+" "+[x,y]);
+    }
+    const sheet=camera.projected;
+    nodes.undo.click();settle();
+    assert.equal(nodes["initial-flat"].getAttribute("aria-pressed"),"false");
+    nodes["initial-flat"].click();settle();
+    assert.deepEqual(camera.projected,sheet);
+  }
+});
+
+test("panel labels do not show through a covering panel or number its rendering patches separately",()=>{
+  const {nodes,camera,canvas}=driveStudio(),ctx=canvas.getContext("2d");
+  const labels=[];
+  ctx.fillText=s=>{if(/^[PF]\d+$/.test(s))labels.push(s);};
+  camera.pitch=Math.PI/2;camera.yaw=0;
+  const a=camera.model.faces[0];
+  camera.patches=[{owner:1,ids:a.slice(0,3)},{owner:1,ids:[a[0],a[2],a[3]]},
+    {owner:2,ids:[5,6,7,8]}];
+  const p=camera.points.map(v=>v.slice());
+  a.forEach((id,i)=>{p[id-1]=plate[i].slice();});
+  plate.forEach(([x,y],i)=>{p[i+4]=[x,y,.5];});
+  camera.points=p;nodes["show-ids"].click();
+  assert.ok(labels.includes("F2"));assert.ok(!labels.includes("F1"));
+  labels.length=0;camera.pitch=-Math.PI/2;camera.draw();
+  assert.equal(labels.filter(s=>s==="F1").length,1);assert.ok(!labels.includes("F2"));
+});
+
+test("typed angles and multiple locks survive a point drag and can be undone",()=>{
+  const {select,drive,aim,settle,camera,nodes,correctToward}=driveStudio();
+  select(0);
+  for(const v of ["","abc","181","-190"]) {
+    aim(v);assert.equal(drive.note,"range");
+    assert.ok(nodes.undo.disabled);
+  }
+  aim(90,true);
+  assert.equal(drive.locks.size,1);
+  const held=drive.selected;
+  assert.ok(Math.abs(drive.angle-90)<1e-8);
+  drive.select(drive.edges[1]);aim(-55,true);
+  assert.equal(drive.locks.size,2);
+  const q0=camera.points;
+  let [x,y]=camera.projected[6];
+  correctToward(7,[x,y-17]);settle();
+  assert.notDeepEqual(q0,camera.points);
+  for(const {hinge,angle} of drive.locks.values())
+    assert.ok(Math.abs(hinge.measure(drive.state.beta,angle)-angle)<1e-8);
+  const q1=camera.points;
+  [x,y]=camera.projected[4];
+  correctToward(5,[x,y+30]);settle();
+  assert.deepEqual(camera.points,q1);
+  nodes.undo.click();
+  assert.deepEqual(camera.points,q0);
+  assert.equal(drive.locks.size,2);
+  nodes.undo.click();
+  assert.equal(drive.locks.size,1);
+  drive.unlock(held);
+  assert.equal(drive.locks.size,0);
+  nodes.undo.click();
+  assert.equal(drive.locks.size,1);
+  nodes["research-toggle"].click();
+  nodes["research-toggle"].click();
+  assert.equal(drive.locks.size,0);
+});
+
+test("a rejected angle drive or pending edit never leaves a false lock or stale frame",()=>{
+  const {drive,aim,settle,camera,nodes,activateModel}=driveStudio("squaretwist");
+  drive.select(drive.edges[1]);
+  drive.toggleLock();settle();
+  assert.equal(drive.locks.size,1);
+  drive.select(drive.edges[0]);
+  const before=camera.points;
+  aim(-77,true);
+  assert.equal(drive.note,"conflict");
+  assert.equal(drive.locks.size,1);assert.equal(camera.points,before);
+  drive.unlock([...drive.locks.values()][0].hinge);
+  drive.start(-180);
+  nodes["research-toggle"].click();
+  settle();
+  assert.equal(camera.points,before);
+  nodes["research-toggle"].click();
+  drive.select(drive.edges[0]);
+  drive.start(180);
+  activateModel(models.miura);
+  const switched=camera.points;
+  settle();
+  assert.equal(camera.points,switched);
+  assert.equal(drive.form.hidden,true);
+  assert.equal(drive.locks.size,0);
+});
+
+test("a contact stop reports the reached angle, and cannot lock the unreachable target",()=>{
+  const {drive,aim,select,toggle,nodes,camera}=driveStudio();
+  toggle.click();select(0);
+  const initial=camera.points;
+  aim(180,true);
+  assert.equal(drive.note,"contact");
+  assert.equal(Number(drive.field.value),180);
+  assert.notEqual(drive.current.textContent,"180°");
+  assert.equal(drive.locks.size,0);
+  assert.ok(drive.angle>175 && drive.angle<180);
+  nodes.undo.click();assert.deepEqual(camera.points,initial);
+  toggle.click();aim(-180,true);
+  assert.equal(drive.angle,-180);
+  assert.equal(drive.locks.size,1);
+  drive.toggleLock();drive.select(null);
+  drive.select(drive.edges[0]);
+  assert.equal(drive.angle,-180);
+});
+
+test("taps toggle equal-increment drives, releasing one preserves the rest",()=>{
+  const {drive:d,camera,canvas,aim,settle,nodes,key}=driveStudio();
+  const tap=(i,touch=false)=>{
+    const h=d.edges[i], a=camera.projected[h.a-1], b=camera.projected[h.b-1];
+    for (const kind of ["pointerdown","pointerup"])
+      canvas.pointer(kind,(a[0]+b[0])/2,(a[1]+b[1])/2,1,touch?"touch":"mouse");
+    settle();
+  };
+  const group=()=>d.selection.map(h=>d.edges.findIndex(e=>e.id===h.id));
+  const angles=()=>d.selection.map(h=>Math.round(d.readings.get(h.id)*1e6)/1e6);
+  const before=camera.points;
+  tap(0);tap(0);
+  assert.equal(d.selected,null);assert.ok(d.form.hidden);
+  tap(0);tap(1,true);tap(2);
+  assert.equal(camera.points,before);assert.deepEqual(group(),[0,1,2]);
+  assert.deepEqual(angles(),[28,37,48]);
+  aim(40);
+  assert.deepEqual(angles(),[40,49,60]);
+  assert.equal(nodes["mobility-value"].textContent,"4");
+  const released=camera.points.slice(10);
+  tap(1,true);aim(50);
+  assert.deepEqual(angles(),[50,70]);
+  assert.deepEqual(camera.points.slice(10),released);
+  const held=camera.points;
+  tap(0);
+  assert.deepEqual(group(),[2]);assert.deepEqual(angles(),[70]);
+  assert.equal(camera.points,held);
+  tap(1);assert.deepEqual(group(),[2,1]);
+  aim(60,true);
+  assert.equal(d.locks.size,2);
+  assert.deepEqual(angles(),[60,39]);
+  assert.equal(nodes["mobility-value"].textContent,"4");
+  nodes.undo.click();settle();
+  assert.equal(d.locks.size,0);assert.deepEqual(camera.points,held);
+  assert.ok(key("Escape"));assert.ok(d.form.hidden);
+});
+
+test("group limits apply only with contact and refresh when contact is switched",()=>{
+  const {drive:d,select,aim,settle,nodes,camera}=driveStudio();
+  select(0);d.toggle(d.edges[3]);
+  const before=camera.points;
+  nodes["contact-toggle"].click();
+  aim(180,true);
+  assert.equal(d.note,"groupLimit");assert.equal(d.locks.size,0);
+  assert.equal(camera.points,before);assert.ok(nodes.undo.disabled);
+  nodes["contact-toggle"].click();
+  aim(144);
+  const other=d.selection[1];
+  assert.equal(d.readings.get(other.id),180);assert.ok(!d.more.disabled);
+  aim(-60);
+  assert.ok(Math.abs(d.readings.get(other.id)+24)<1e-8);
+  d.nudge(-1);settle();
+  assert.ok(Math.abs(d.angle+65)<1e-8);
+  assert.ok(Math.abs(d.readings.get(other.id)+29)<1e-8);
+  assert.equal(d.note,"");
+});
+
+function tapSupport(app,button,index,touch=false) {
+  const {canvas,camera,nodes}=app, d=camera.drive;
+  assert.equal(nodes[button].getAttribute("aria-pressed"),"true");
+  const h=d?.edges[index];
+  const ids=button==="fix-panel"?camera.model.faces[index-1]:[h.a,h.b];
+  const mid=[0,1].map(k=>ids.reduce((s,i)=>s+camera.projected[i-1][k],0)/ids.length);
+  for(const type of ["pointermove","pointerdown","pointerup"])
+    canvas.pointer(type,...mid,1,touch?"touch":"mouse");
+  settleEntry(app);
+  assert.equal(nodes[button].getAttribute("aria-pressed"),"true");
+}
+function pickSupport(app,button,index,touch=false) {
+  app.nodes[button].click();
+  tapSupport(app,button,index,touch);
+  app.nodes[button].click();
+  assert.equal(app.nodes[button].getAttribute("aria-pressed"),"false");
+}
+
+test("control selections survive taps off the crease, point grabs and orbiting the sheet",()=>{
+  for(const touch of [false,true]) {
+    const app=driveStudio(),{camera,canvas,nodes,drive:d,settle}=app;
+    const pointer=(action,xy)=>canvas.pointer("pointer"+action,xy[0],xy[1],1,touch?"touch":"mouse");
+    const tap=xy=>{pointer("down",xy);pointer("up",xy);settle();};
+    const mid=ids=>[0,1].map(k=>ids.reduce((sum,id)=>sum+camera.projected[id-1][k],0)/ids.length);
+    const check=()=>{
+      assert.deepEqual(d.selection.map(h=>h.id),[1,2]);
+      assert.equal(nodes["hinge-count"].textContent,"2");
+      assert.equal(nodes["hinge-clear"].hidden,false);
+      assert.equal(d.form.hidden,false);
+    };
+    tap(mid([1,2]));
+    assert.equal(d.groupLabels.length,1);
+    assert.equal(nodes["hinge-count"].textContent,"1");
+    tap(mid([1,4]));check();
+    const original=camera.points;
+    for(const p of [[80,540],mid([1,2,3,4]),camera.projected[0],camera.projected[6]]) {tap(p);check();}
+    pointer("down",[80,540]);pointer("move",[107,559]);pointer("up",[107,559]);
+    canvas.wheel(-1);check();
+    assert.deepEqual(camera.points,original);
+    const [x,y]=camera.projected[4];
+    pointer("down",[x,y]);pointer("move",[x,y+13]);pointer("up",[x,y+13]);settle();check();
+    assert.notDeepEqual(camera.points,original);
+    for(const h of d.selection) angleNear(d.readings.get(h.id),h.measure(d.state.beta));
+    d.groupLabels[0].button.click();
+    assert.deepEqual(d.selection.map(h=>h.id),[2]);
+    tap(mid([1,4]));
+    assert.equal(d.selected,null);assert.ok(d.form.hidden && nodes["hinge-clear"].hidden);
+  }
+});
+
+test("clearing drives cancels the target and keeps angle holds, geometry, counts and undo history",()=>{
+  const app=driveStudio(),{nodes,drive:d,camera,canvas,settle}=app;
+  const clear=nodes["hinge-clear"];
+  assert.ok(clear.hidden);
+  d.select(d.edges[3]);d.toggleLock();settle();
+  assert.ok(clear.hidden);
+  pickSupport(app,"fix-crease",2);
+  const holds=[...d.locks.values()], n=nodes["mobility-value"].textContent;
+  assert.equal(holds.length,2);assert.equal(n,"3");
+  d.select(d.edges[0]);d.toggle(d.edges[1]);
+  for(const h of d.edges.slice(2)) {
+    const [x,y]=[0,1].map(k=>(camera.projected[h.a-1][k]+camera.projected[h.b-1][k])/2);
+    canvas.pointer("pointerdown",x,y);canvas.pointer("pointerup",x,y);
+    assert.deepEqual(d.selection.map(e=>e.id),[1,2]);
+  }
+  assert.equal(nodes["hinge-fixed-count"].textContent,"固定折痕 1");
+  assert.equal(clear.getAttribute("aria-label"),"清空控制折痕");
+  nodes.language.click();assert.equal(clear.getAttribute("aria-label"),"Clear drives");
+  nodes.language.click();assert.equal(nodes["hinge-count"].textContent,"2");
+  nodes["second-order"].click();settle();
+  const pose=camera.points, beta=d.state.beta;
+  const move=turn(d,"touch");move("down",28);move("move",90);
+  assert.ok(d.command && d.grip && app.frames.size);
+  clear.click();move("up",91);settle();
+  assert.ok(!d.command && !d.grip && !d.frame);
+  assert.ok(clear.hidden && d.form.hidden && d.group.hidden && !nodes["hinge-fixed-count"].hidden);
+  assert.equal(d.selected,null);assert.deepEqual(d.selection,[]);assert.deepEqual(d.linked,[]);
+  assert.deepEqual([...d.locks.values()],holds);
+  assert.equal(camera.points,pose);assert.equal(d.state.beta,beta);
+  assert.equal(nodes["mobility-value"].textContent,n);
+  assert.equal(nodes["compat-panel"].hidden,false);
+  nodes.undo.click();settle();
+  assert.equal(d.fixedCreases().length,0);assert.equal(d.locks.size,1);
+  assert.ok(nodes["hinge-summary"].hidden);
+  d.select(d.edges[0]);d.start(75,true);
+  d.close.click();settle();
+  assert.ok(!d.command && !d.selected && clear.hidden);assert.equal(d.locks.size,1);
+});
+
+test("pinning a panel rebuilds the selected drive frames and fixing one drive keeps the others",()=>{
+  const app=driveStudio(), {camera,drive:d,nodes,settle,aim}=app;
+  d.select(d.edges[0]);d.toggle(d.edges[1]);
+  const ids=()=>d.selection.map(h=>h.id), before=camera.points,initial=d.selected;
+  nodes["fix-panel"].click();
+  assert.ok(d.form.hidden);assert.deepEqual(ids(),[1,2]);
+  tapSupport(app,"fix-panel",3);
+  assert.deepEqual(ids(),[1,2]);assert.notEqual(d.selected,initial);
+  assert.equal(camera.points,before);
+  nodes["fix-panel"].click();
+  assert.ok(!d.form.hidden);aim(40);
+  angleNear(d.angle,40);angleNear(d.readings.get(2),49);
+  for(const id of camera.model.faces[2]) assert.deepEqual(camera.points[id-1],before[id-1]);
+  nodes.undo.click();settle();nodes.undo.click();settle();
+  assert.deepEqual(ids(),[1,2]);assert.deepEqual(camera.points,before);
+  for(const i of [1,0]) {
+    d.select(d.edges[0]);d.toggle(d.edges[1]);
+    pickSupport(app,"fix-crease",i);
+    assert.deepEqual(ids(),[2-i]);
+    assert.equal(nodes["hinge-count"].textContent,"1");
+    assert.equal(d.fixedCreases().length,1);
+    nodes.undo.click();settle();
+    assert.equal(d.locks.size,0);
+  }
+});
+
+test("fixed crease totals keep increasing past zero mobility and compact screens allow short creases",()=>{
+  const app=driveStudio("miura"), {camera,drive:d,nodes,canvas,settle}=app;
+  settle();nodes["fix-crease"].click();
+  const pose=camera.points, total=nodes["hinge-fixed-count"];
+  for(let i=0;i<d.edges.length;i++) {
+    tapSupport(app,"fix-crease",i);
+    assert.equal(d.fixedCreases().length,i+1);
+    assert.equal(total.textContent,"固定折痕 "+(i+1));
+    assert.equal(nodes["mobility-value"].textContent,"0");
+  }
+  assert.equal(camera.points,pose);assert.ok(d.edges.length>20);
+  tapSupport(app,"fix-crease",0);
+  assert.equal(total.textContent,"固定折痕 "+(d.edges.length-1));
+  nodes.undo.click();settle();
+  assert.equal(d.fixedCreases().length,d.edges.length);
+  canvas.clientWidth=568;canvas.clientHeight=320;
+  nodes.model.change("checker");settle();
+  assert.ok(total.hidden);
+  nodes["fix-crease"].click();
+  for(let i=0;i<16;i++) {
+    tapSupport(app,"fix-crease",i,true);
+    assert.ok(d.locks.has(d.edges[i].id));
+  }
+  assert.equal(total.textContent,"固定折痕 16");
+  nodes["fix-crease"].click();
+  const h=d.edges[19];
+  const mid=[0,1].map(k=>(camera.projected[h.a-1][k]+camera.projected[h.b-1][k])/2);
+  for(const action of ["pointerdown","pointerup"]) canvas.pointer(action,...mid,3,"touch");
+  assert.equal(d.selected.id,h.id);
+});
+
+test("only nonempty crease groups have clear buttons, independently of panel pins",()=>{
+  const html=read("index.html"), row=html.match(/<div id="clear-supports" hidden>([\s\S]*?)<\/div>/)[1];
+  const ids=["hinge-clear","clear-creases"];
+  assert.deepEqual([...row.matchAll(/<button [^>]*id="([^"]+)" hidden/g)].map(m=>m[1]),ids);
+  assert.doesNotMatch(html,/id="clear-panels"|清空固定面板/);
+  const app=driveStudio(),{nodes,drive:d,settle}=app;
+  const check=(controls,fixed)=>{
+    assert.deepEqual(ids.map(id=>!nodes[id].hidden),[controls,fixed]);
+    assert.equal(nodes["clear-supports"].hidden,!controls && !fixed);
+  };
+  const names=()=>ids.map(id=>nodes[id].getAttribute("aria-label"));
+  check(false,false);
+  assert.deepEqual(names(),["清空控制折痕","清空固定折痕"]);
+  pickSupport(app,"fix-panel",3);check(false,false);
+  d.select(d.edges[0]);check(true,false);
+  d.toggleFixedCrease(d.edges[1]);check(true,true);
+  nodes.language.click();check(true,true);
+  assert.deepEqual(names(),["Clear drives","Clear fixed creases"]);
+  nodes["hinge-clear"].click();settle();check(false,true);
+  nodes["clear-creases"].click();settle();check(false,false);
+  nodes.undo.click();settle();check(false,true);
+  d.select(d.edges[0]);check(true,true);
+  nodes["clear-creases"].click();settle();check(true,false);
+  d.toggleLock();settle();check(false,false);
+  d.toggleLock();settle();check(true,false);
+  nodes["initial-flat"].click();settle();check(false,false);
+  d.toggleFixedCrease(d.edges[1]);check(false,true);
+  nodes["research-toggle"].click();settle();check(false,false);
+});
+
+test("clearing fixed creases is one undoable edit, retaining separate locks, pins and drives",()=>{
+  const app=driveStudio(),{drive:d,nodes,camera,settle}=app;
+  pickSupport(app,"fix-panel",3);
+  d.select(d.edges[0]);d.toggleLock();settle();
+  d.toggleFixedCrease(d.edges[0]);d.toggleFixedCrease(d.edges[1]);
+  d.select(d.edges[3]);
+  const before=camera.points, pin=camera.model, angle=d.locks.get(1).angle;
+  assert.equal(d.kind(1),3);assert.equal(d.kind(2),2);
+  assert.equal(nodes["mobility-value"].textContent,"1");
+  nodes["second-order"].click();settle();
+  assert.ok(!nodes["compat-panel"].hidden);
+  nodes["fix-crease"].click();
+  nodes["clear-creases"].click();settle();
+  assert.equal(nodes["fix-crease"].getAttribute("aria-pressed"),"true");
+  assert.ok(nodes["compat-panel"].hidden && nodes["clear-creases"].hidden);
+  assert.equal(d.kind(1),1);assert.equal(d.kind(2),0);
+  assert.equal(d.controls().length,1);
+  assert.equal(d.locks.get(1).angle,angle);
+  assert.equal(d.selected.id,d.edges[3].id);
+  assert.equal(camera.model,pin);assert.equal(camera.points,before);
+  assert.equal(nodes["mobility-value"].textContent,"3");
+  nodes["clear-creases"].click();nodes.undo.click();settle();
+  assert.equal(d.kind(1),3);assert.equal(d.kind(2),2);
+  assert.equal(d.fixedCreases().length,2);assert.equal(d.locks.get(1).angle,angle);
+  assert.equal(camera.points,before);assert.equal(nodes["mobility-value"].textContent,"1");
+  d.select(d.edges[1]);
+  nodes["clear-creases"].click();settle();
+  assert.equal(d.selected,null);assert.ok(!d.driving && nodes["hinge-clear"].hidden);
+});
+
+test("individual panel releases keep the initial face and other pins until explicitly removed",()=>{
+  const app=driveStudio(),{drive:d,nodes,camera,settle,aim}=app;
+  const tags=new Map();
+  nodes["fixed-panels"].appendChild=tag=>tags.set(tag.textContent,tag);
+  d.select(d.edges[0]);aim(52,true);
+  d.toggleFixedCrease(d.edges[1]);
+  pickSupport(app,"fix-panel",3);pickSupport(app,"fix-panel",4);
+  const before=camera.points, basis=camera.model, projections=camera.projected;
+  assert.deepEqual([...basis.fixedPanels],[3,4]);assert.equal(basis.fixedFace,1);
+  d.select(d.edges[2]);d.toggle(d.edges[3]);
+  const ids=()=>d.selection.map(h=>h.id), selected=ids();
+  assert.equal(nodes["mobility-value"].textContent,"1");
+  nodes["fix-panel"].click();
+  tags.get("面板 3").click();settle();
+  assert.deepEqual([...camera.model.fixedPanels],[4]);assert.equal(camera.model.fixedFace,1);
+  assert.equal(nodes["fix-panel"].getAttribute("aria-pressed"),"true");
+  assert.deepEqual(ids(),selected);assert.equal(d.kind(1),1);assert.equal(d.kind(2),2);
+  nodes.undo.click();settle();
+  assert.equal(camera.model,basis);assert.deepEqual(ids(),selected);
+  for(const name of ["初始面 1","面板 3","面板 4"]) {tags.get(name).click();settle();}
+  assert.equal(camera.fixed.size,0);assert.ok(nodes["fixed-panels"].hidden);
+  assert.equal(camera.points,before);assert.deepEqual(camera.projected,projections);
+  assert.equal(nodes["mobility-value"].textContent,"3");
+  nodes["fix-panel"].click();
+  aim(58);angleNear(d.angle,58);
+  for(const {hinge,angle} of d.locks.values()) angleNear(hinge.measure(d.state.beta),angle);
+});
+
+test("panel picks alone never expose a crease clear row on point supports or uncreased sheets",()=>{
+  const app=driveStudio("resch"),{camera,nodes,settle}=app;
+  settle();
+  const fixed=camera.model.fixedNode;
+  assert.deepEqual([...camera.fixed],[fixed]);assert.ok(nodes["clear-supports"].hidden);
+  pickSupport(app,"fix-panel",1);
+  assert.ok(!nodes["fixed-panels"].hidden && nodes["clear-supports"].hidden);
+  pickSupport(app,"fix-panel",1);
+  assert.deepEqual([...camera.fixed],[fixed]);
+  assert.equal(nodes["mobility-value"].textContent,"5");
+  app.activateModel(C.build({outline:[[0,0],[1,0],[1,1],[0,1]],creases:[]}));settle();
+  assert.ok(!nodes["fixed-panels"].hidden && nodes["clear-supports"].hidden);
+  pickSupport(app,"fix-panel",1);
+  assert.equal(camera.fixed.size,0);assert.equal(nodes["mobility-value"].textContent,"0");
+  assert.ok(nodes["hinge-clear"].hidden && nodes["clear-creases"].hidden);
+});
+
+function tapPin(app,id,touch=false) {
+  const {camera,canvas,nodes}=app;
+  assert.equal(nodes["fix-panel"].getAttribute("aria-pressed"),"true");
+  const [x,y]=camera.projected[id-1];
+  for(const type of ["pointermove","pointerdown","pointerup"])
+    canvas.pointer(type,x,y,1,touch?"touch":"mouse");
+  app.settle();
+}
+
+test("node taps and panel groups coexist with crease picking, locks, counts and undo",()=>{
+  for(const touch of [false,true]) {
+    const app=driveStudio(),{camera,nodes,drive:d,settle}=app;
+    const button=nodes["fix-panel"],previous=camera.points;
+    const check=(ids,dof)=>{
+      assert.deepEqual(camera.fixed,new Set(ids));
+      assert.equal(nodes["panel-total"].textContent,"固定节点 "+ids.length);
+      assert.equal(nodes["mobility-value"].textContent,String(dof));
+      assert.equal(camera.points,previous);
+      assert.equal(button.getAttribute("aria-pressed"),"true");
+    };
+    assert.equal(button.querySelector("span").textContent,"固定节点");
+    nodes.language.click();assert.equal(button.querySelector("span").textContent,"Pin nodes");
+    nodes.language.click();
+    button.click();check([1,2,3,4],4);
+    tapPin(app,5,touch);check([1,2,3,4,5],3);
+    assert.ok(nodes["clear-supports"].hidden);
+    tapSupport(app,"fix-panel",2,touch);check([1,2,3,4,5,6],3);
+    tapSupport(app,"fix-panel",2,touch);check([1,2,3,4,5],3);
+    tapPin(app,5,touch);check([1,2,3,4],4);
+    tapPin(app,1,touch);check([2,3,4],4);
+    assert.equal(camera.model.fixedFace,null);
+    assert.ok(!camera.model.masterRows[0].index.length); // implied by the three remaining pins
+    tapPin(app,2,touch);check([3,4],4);
+    assert.equal(S.rigidFrame(camera.model).rigid,1);
+    nodes.undo.click();settle();check([2,3,4],4);
+    nodes.undo.click();settle();check([1,2,3,4],4);
+    assert.equal(camera.model.fixedFace,1);
+    nodes["fix-crease"].click();tapSupport(app,"fix-crease",1,touch);
+    check([1,2,3,4],3);
+    tapPin(app,5,touch);check([1,2,3,4,5],2);
+    assert.equal(d.fixedCreases().length,1);
+    nodes["second-order"].click();settle();assert.ok(!nodes["compat-panel"].hidden);
+    tapPin(app,5,touch);check([1,2,3,4],3);
+    assert.ok(nodes["compat-panel"].hidden);
+    tapSupport(app,"fix-crease",1,touch);check([1,2,3,4],4);
+  }
+});
+
+test("releasing a shared node preserves the other pins and explains a dependent marker",()=>{
+  const app=driveStudio(),{nodes,camera,canvas,settle}=app;
+  const before=camera.points;
+  nodes["fix-panel"].click();
+  tapSupport(app,"fix-panel",2);
+  tapSupport(app,"fix-panel",4);
+  assert.equal(nodes["panel-total"].textContent,"固定节点 8");
+  tapPin(app,1);
+  assert.deepEqual(camera.fixed,new Set([2,3,4,5,6,9,10]));
+  assert.deepEqual([...camera.model.fixedPanels],[4]);
+  assert.equal(nodes["panel-total"].textContent,"固定节点 7");
+  assert.equal(camera.model.masterRows[0].index.length,0);
+  const [x,y]=camera.projected[0];
+  canvas.pointer("pointerdown",x,y);canvas.pointer("pointermove",x+15,y+9);settle();
+  assert.match(nodes.hint.textContent,/P1 的位置仍由其他固定节点/);
+  canvas.pointer("pointerup",x+15,y+9);settle();
+  assert.equal(camera.points,before);
+  assert.ok(!camera.fixed.has(1));
+  nodes.undo.click();settle();
+  assert.deepEqual(camera.fixed,new Set([1,2,3,4,5,6,9,10]));
+  assert.deepEqual([...camera.model.fixedPanels],[2,4]);
+  assert.equal(camera.model.fixedFace,1);
+});
+
+test("a pin holds its current coordinates during a drive and has an independent release tag",()=>{
+  const app=driveStudio(),{drive:d,nodes,camera,settle,aim}=app;
+  const tags=new Map();
+  nodes["fixed-panels"].appendChild=tag=>tags.set(tag.textContent,tag);
+  d.select(d.edges[0]);aim(37);
+  d.select(d.edges[2]);d.toggleLock();settle();
+  d.select(d.edges[1]);
+  const original=camera.points,hold=d.edges[2].id,drive=d.selected.id;
+  nodes["fix-panel"].click();tapPin(app,5);
+  assert.equal(d.selected.id,drive);assert.equal(d.kind(hold),1);
+  assert.equal(nodes["mobility-value"].textContent,"3");
+  assert.equal(tags.get("P5").getAttribute("aria-label"),"解除固定 P5");
+  aim(-23);angleNear(d.angle,-23);
+  assert.notDeepEqual(camera.points,original);
+  assert.deepEqual(camera.points[4],original[4]);
+  assert.ok(S.edgeError(camera.model,camera.points)<1e-9);
+  const moved=camera.points;
+  tags.get("P5").click();settle();
+  assert.equal(nodes["mobility-value"].textContent,"4");
+  assert.equal(camera.points,moved);assert.equal(d.kind(hold),1);
+  nodes.undo.click();settle();assert.ok(camera.fixed.has(5));
+  nodes["initial-flat"].click();settle();
+  assert.deepEqual(camera.fixed,new Set([1,2,3,4]));assert.equal(d.locks.size,0);
+  nodes.undo.click();settle();assert.ok(camera.fixed.has(5));
+  assert.equal(d.kind(hold),1);
+  nodes["research-toggle"].click();settle();
+  assert.deepEqual(camera.fixed,new Set([1,2,3,4]));
+});
+
+test("pin mode preserves real drags and cancellations without adding supports",()=>{
+  for(const touch of [false,true]) for(const fast of [false,true]) {
+    const app=driveStudio(),{nodes,camera,canvas,settle}=app;
+    nodes["fix-panel"].click();
+    const [x,y]=camera.projected[4],before=camera.points;
+    const send=(type,dy=0)=>canvas.pointer("pointer"+type,x,y+dy,1,touch?"touch":"mouse");
+    send("down");send("cancel");settle();
+    assert.ok(nodes.undo.disabled);
+    send("down");if(!fast)send("move",17);send("up",17);settle();
+    assert.notDeepEqual(camera.points,before);
+    assert.deepEqual(camera.fixed,new Set([1,2,3,4]));
+    nodes.undo.click();settle();assert.deepEqual(camera.points,before);
+  }
+});
+
+test("point support models allow releasing and repinning their original anchor",()=>{
+  const app=driveStudio("resch"),{camera,nodes,settle}=app;
+  settle();
+  const anchor=camera.model.fixedNode,before=camera.points;
+  const byId=new Map();
+  nodes["fixed-panels"].appendChild=tag=>byId.set(tag.textContent,tag);
+  nodes["fix-panel"].click();byId.get("P"+anchor).click();settle();
+  assert.equal(camera.fixed.size,0);assert.equal(camera.points,before);
+  assert.equal(nodes["mobility-value"].textContent,"5");
+  assert.equal(S.rigidFrame(camera.model).rigid,6);
+  const [x,y]=camera.projected[anchor-1];
+  assert.ok(app.correctToward(anchor,[x+10,y+7]));
+  const moved=camera.points;
+  assert.notDeepEqual(moved[anchor-1],before[anchor-1]);
+  assert.equal(nodes["mobility-value"].textContent,"5");
+  nodes["research-toggle"].click();settle();
+  assert.deepEqual([...camera.fixed],[anchor]);
+  assert.equal(camera.points,moved);
+  assert.deepEqual(camera.model.origin[anchor-1],moved[anchor-1]);
+});
+
+test("panel and crease fixing stay active over multiple taps, including simultaneous use",()=>{
+  for(const touch of [false,true]) {
+    const app=driveStudio(), {nodes,camera,drive:d,key}=app;
+    const pins=()=>[...camera.model.fixedPanels || []], before=camera.points;
+    const panel=nodes["fix-panel"], crease=nodes["fix-crease"];
+    const tapFace=id=>tapSupport(app,"fix-panel",id,touch);
+    const tapEdge=id=>tapSupport(app,"fix-crease",id,touch);
+    panel.click();tapFace(3);tapFace(4);tapFace(3);
+    assert.deepEqual(pins(),[4]);assert.equal(nodes["mobility-value"].textContent,"3");
+    crease.click();tapEdge(0);tapEdge(1);
+    assert.equal(d.fixedCreases().length,2);assert.equal(nodes["mobility-value"].textContent,"1");
+    tapFace(3);assert.deepEqual(pins(),[4,3]);assert.equal(d.locks.size,2);
+    assert.equal(nodes["mobility-value"].textContent,"0");
+    tapEdge(0);assert.equal(d.locks.size,1);assert.ok(d.locks.has(d.edges[1].id));
+    assert.equal(camera.points,before);assert.equal(d.selected,null);
+    panel.click();assert.equal(panel.getAttribute("aria-pressed"),"false");
+    tapEdge(0);assert.equal(d.locks.size,2);
+    nodes.undo.click();assert.equal(d.locks.size,1);
+    assert.equal(crease.getAttribute("aria-pressed"),"true");
+    panel.click();assert.ok(key("Escape"));
+    assert.equal(panel.getAttribute("aria-pressed"),"false");
+    assert.equal(crease.getAttribute("aria-pressed"),"false");
+    assert.deepEqual(pins(),[4,3]);assert.equal(d.locks.size,1);
+    app.select(0);assert.equal(d.form.hidden,false);
+    crease.click();assert.equal(d.form.hidden,true);
+    nodes["research-toggle"].click();
+    assert.equal(crease.getAttribute("aria-pressed"),"false");
+    assert.equal(d.locks.size,0);assert.deepEqual(pins(),[]);
+  }
+});
+
+test("support tools pin the current pose, distinguish locks in the count and undo independently",()=>{
+  const app=driveStudio(), {camera,drive:d,select,aim,nodes,settle}=app;
+  const count=()=>Number(nodes["mobility-value"].textContent);
+  select(0);aim(55);
+  const before=camera.points;
+  pickSupport(app,"fix-crease",0);
+  assert.equal(d.locks.size,1);assert.equal(d.selected,null);
+  assert.equal(camera.points,before);assert.equal(count(),3);
+  pickSupport(app,"fix-crease",0,true);assert.equal(d.locks.size,0);assert.equal(count(),4);
+  nodes.undo.click();settle();assert.equal(d.locks.size,1);
+  pickSupport(app,"fix-panel",3);
+  assert.equal(count(),2);assert.deepEqual([...camera.model.fixedPanels],[3]);
+  assert.equal(camera.points,before);
+  d.select(d.edges[1]);d.toggle(d.edges[2]);aim(50,true);
+  assert.equal(d.note,"pinned");assert.equal(camera.points,before);assert.equal(d.locks.size,1);
+  d.toggle(d.edges[2]);aim(-90);
+  assert.ok(Math.abs(d.angle+90)<1e-8);
+  for(const id of camera.model.faces[2]) assert.deepEqual(camera.points[id-1],before[id-1]);
+  const lock=[...d.locks.values()][0];
+  assert.ok(Math.abs(lock.hinge.measure(d.state.beta)-55)<1e-8);
+  assert.equal(count(),2);
+  nodes.undo.click();settle();assert.deepEqual(camera.points,before);
+  nodes.undo.click();settle();assert.equal(count(),3);assert.equal(d.locks.size,1);
+  nodes.undo.click();settle();assert.equal(d.locks.size,0);
+});
+
+test("changing several pins neither redefines rest lengths nor revives supports in ordinary mode",()=>{
+  const app=driveStudio(), {camera,drive:d,nodes,aim,settle}=app;
+  const initial=camera.points, original=camera.model;
+  for(const id of [2,3,4,5]) {
+    pickSupport(app,"fix-panel",id,true);
+    assert.equal(camera.points,initial);
+    assert.equal(camera.model.vertices,original.vertices);
+    assert.equal(nodes["mobility-value"].textContent,String(5-id));
+  }
+  assert.equal(camera.model.free,0);
+  pickSupport(app,"fix-panel",2);assert.equal(nodes["mobility-value"].textContent,"1");
+  d.select(d.edges[0]);aim(13,true);assert.equal(d.locks.size,1);
+  const moved=camera.points;
+  nodes["research-toggle"].click();settle();
+  assert.equal(camera.model,original);assert.equal(camera.points,moved);assert.equal(d.locks.size,0);
+  nodes.undo.click();settle();
+  assert.equal(camera.model,original);assert.equal(camera.drive,null);
+  for(const [i,p] of initial.entries()) assert.ok(Math.hypot(...p.map((v,k)=>v-camera.points[i][k]))<1e-12);
+  assert.ok(nodes.undo.disabled);
+});
+
+test("contact locks the full-precision reached angle without sweeping toward a rejected target",()=>{
+  for(const sign of [-1,1]) {
+    const {drive:d,toggle,select,aim,settle,guard,camera,nodes}=driveStudio();
+    toggle.click();select(0);aim(sign*180);
+    assert.equal(d.note,"contact");
+    const before=camera.points, angle=d.angle;
+    assert.ok(Math.abs(angle)>175 && Math.abs(angle)<180);
+    assert.equal(d.lockButton.querySelector("span").textContent,"锁定实际角");
+    let calls=0;
+    const g=guard(), limit=g.limit.bind(g);
+    g.limit=function*(...args){calls++;return yield* limit(...args);};
+    d.lockButton.click();settle();
+    assert.equal(d.locks.get(d.selected.id).angle,angle);
+    assert.equal(calls,0);assert.equal(camera.points,before);
+    nodes.undo.click();settle();
+    assert.equal(d.locks.size,0);assert.equal(camera.points,before);
+  }
+});
+
+test("a coincident free corner wins over a support for mouse and touch, on either side of contact",()=>{
+  const pattern=C.build({outline:[[0,0],[2,0],[2,1],[0,1]],creases:[[[1,0],[1,1]]]});
+  for(const contact of [false,true]) for(const sign of [-1,1]) for(const type of ["mouse","touch"]) {
+    const app=driveStudio(), {drive:d,camera,canvas,aim,settle}=app;
+    app.activateModel(pattern);settle();
+    if(contact) app.toggle.click();
+    d.select(d.edges[0]);aim(180*sign);d.select(null);
+    camera.pitch=type==="touch"?-.78:.78;camera.draw();
+    const before=camera.points;
+    for(const [free,anchor] of [[3,1],[4,6]]) {
+      const [x,y]=camera.projected[anchor-1];
+      assert.equal(camera.pick(x,y,type==="touch"),free);
+      canvas.pointer("pointermove",x+1,y-1,1,type);
+      assert.equal(canvas.dataset.cursor,"node");
+    }
+    const [x,y]=camera.projected[0],ty=y-18*sign;
+    canvas.pointer("pointerdown",x,y,1,type);assert.equal(camera.selected,3);
+    canvas.pointer("pointermove",x,ty,1,type);app.tick();
+    canvas.pointer("pointerup",x,ty,1,type);settle();
+    assert.ok(Math.hypot(...camera.points[2].map((v,i)=>v-before[2][i]))>.01);
+    for (const id of S.supportNodes(camera.model)) assert.deepEqual(camera.points[id-1],before[id-1]);
+    assert.ok(S.edgeError(camera.model,camera.points)<1e-8);
+  }
+});
+
+test("a distinct layer behind a fixed vertex cannot be picked through that support",()=>{
+  const {camera}=studio();
+  const m=sheets(plate,plate.map(([x,y])=>[x,y,-.1]));
+  camera.model={...m,fixedFace:1};camera.points=m.vertices;
+  camera.yaw=0;camera.pitch=Math.PI/2;camera.draw();
+  const [x,y]=camera.projected[0];
+  assert.equal(camera.visible[4],false);assert.equal(camera.pick(x,y),1);
+});
+
+test("a fixed crease follows a moving axis and removes one independent DOF",()=>{
+  const app=driveStudio("accordion"), {drive:d,camera,aim,nodes}=app;
+  const start=camera.points[2],count=nodes["mobility-value"].textContent;
+  pickSupport(app,"fix-crease",0);
+  const {angle,hinge}=d.locks.get(d.edges[0].id);
+  d.select(d.edges[2]);aim(-58);
+  assert.ok(Math.abs(d.angle+58)<1e-8);
+  assert.ok(Math.hypot(...camera.points[2].map((v,i)=>v-start[i]))>.01);
+  assert.ok(Math.abs(hinge.measure(d.state.beta)-angle)<1e-8);
+  assert.equal(Number(nodes["mobility-value"].textContent),Number(count)-1);
+});
+
+test("contact stops and locks the whole group at its attained angles in a single edit",()=>{
+  const {drive:d,camera,toggle,aim,settle,nodes}=driveStudio();
+  toggle.click();d.select(d.edges[0]);d.toggle(d.edges[1]);aim(171);
+  assert.equal(d.note,"contact");assert.equal(d.locks.size,0);
+  const reached=new Map(d.readings),before=camera.points;
+  const [a,b]=reached.values();
+  assert.ok(a<171 && Math.abs(b-a-9)<1e-8);
+  d.toggleLock();settle();
+  assert.equal(d.locks.size,2);assert.equal(camera.points,before);
+  for(const [id,{angle}] of d.locks) assert.ok(Math.abs(reached.get(id)-angle)<1e-9);
+  nodes.undo.click();settle();
+  assert.equal(d.locks.size,0);assert.equal(camera.points,before);
+});
+
+test("research entry refines both touching 12x12 fixtures with contact off and preserves undo",()=>{
+  for(const fixture of ["checker-contact","checker-tight"]){
+    const app=contactStudio(),{nodes,toggle,camera}=app;
+    app.activateModel(foldedChecker(fixture));
+    const before=camera.points, guard=app.guard();
+    const probe=S.mobilityMeter(camera.model,S.constraints(camera.model,null),{live:true});
+    probe(before);
+    assert.equal(probe.details.withinTolerance,false);
+    let scans=0;
+    const limit=guard.limit.bind(guard);
+    guard.limit=function*(...args){scans++;return yield* limit(...args);};
+    nodes["research-toggle"].click();
+    assert.equal(toggle.getAttribute("aria-checked"),"false");
+    assert.equal(app.guard(),null);
+    if(toggle.disabled){
+      toggle.click();
+      assert.equal(app.guard(),null);
+    }
+    settleEntry(app);
+    assert.equal(scans,0);
+    assert.equal(nodes["research-panel"].hidden,false);
+    assert.equal(nodes.hint.dataset.error,undefined);
+    assert.ok(!toggle.disabled && !nodes["second-order"].disabled);
+    assert.notEqual(camera.points,before);
+    assert.equal(String(probe(camera.points)),nodes["mobility-value"].textContent);
+    assert.ok(probe.details.withinTolerance);
+    assert.ok(probe.details.rms<=1e-12 && probe.details.peak<=5e-11);
+    // The two fixtures overlap after the unconstrained projection. A
+    // subsequent explicit request must still validate the *new* pose.
+    const refined=camera.points;
+    toggle.click();
+    assert.equal(app.hint(),"contactInvalid");
+    assert.equal(app.guard(),null);
+    assert.equal(toggle.getAttribute("aria-checked"),"false");
+    assert.equal(camera.points,refined);
+    assert.ok(!nodes["research-panel"].hidden);
+    nodes.undo.click();settleEntry(app);
+    assert.ok(nodes["research-panel"].hidden && nodes.undo.disabled);
+    assert.deepEqual(camera.points,before);
+    assert.equal(app.guard(),null);
+  }
+});
+
+test("a research fold can re-enable contact once overlapping panels are separated",()=>{
+  const app=contactStudio(),{nodes,toggle,camera}=app,{m,tip}=foldedStrip();
+  app.activateModel(m);
+  nodes["research-toggle"].click();settleEntry(app);
+  const move=delta=>{
+    const [x,y]=camera.projected[tip];
+    app.correctToward(tip+1,[x+delta*8,y+delta*12]);
+  };
+  move(1);
+  assert.ok(camera.points[tip][2]<0);
+  toggle.click();
+  assert.equal(app.guard(),null);
+  assert.equal(app.hint(),"contactInvalid");
+  move(-1);
+  assert.ok(camera.points[tip][2]>0);
+  const pose=camera.points;
+  toggle.click();
+  assert.ok(app.guard() && !nodes["research-panel"].hidden);
+  assert.equal(toggle.getAttribute("aria-checked"),"true");
+  assert.equal(camera.points,pose);
+  assert.equal(nodes.hint.dataset.error,undefined);
+});
+
+test("contact can be enabled after refinement and is cleared again on the next research entry",()=>{
+  const data=new Map(),storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const app=studio(storage),{nodes,toggle,camera}=app;
+  toggle.click();
+  assert.equal(data.get("foldatlas-contact"),"on");
+  const original=app.guard();
+  nodes["research-toggle"].click();settleEntry(app);
+  assert.equal(app.guard(),null);
+  assert.equal(toggle.getAttribute("aria-checked"),"false");
+  assert.equal(data.get("foldatlas-contact"),"off");
+  const pose=camera.points;
+  toggle.click();
+  assert.ok(app.guard() && app.guard()!==original);
+  assert.equal(toggle.getAttribute("aria-checked"),"true");
+  assert.equal(camera.points,pose);
+  assert.ok(!nodes["research-panel"].hidden);
+  nodes["research-toggle"].click();
+  assert.ok(app.guard());
+  nodes["research-toggle"].click();settleEntry(app);
+  assert.equal(app.guard(),null);
+  assert.equal(camera.points,pose);
+  assert.equal(toggle.getAttribute("aria-checked"),"false");
+});
+
+test("restoring research with saved contact on starts unguarded, including the stack demo",()=>{
+  for(const hash of ["","#stack"]){
+    const data=new Map([["foldatlas-research","on"],["foldatlas-contact","on"]]);
+    const storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+    const app=studio(storage,15,hash);
+    settleEntry(app);
+    assert.equal(app.nodes["research-panel"].hidden,false);
+    assert.equal(app.guard(),null);
+    assert.equal(app.toggle.getAttribute("aria-checked"),"false");
+    assert.equal(data.get("foldatlas-contact"),hash?"on":"off");
+    app.toggle.click();
+    assert.ok(app.guard());
+    assert.equal(app.toggle.getAttribute("aria-checked"),"true");
+    app.nodes.reset.click();settleEntry(app);
+    assert.equal(app.guard(),null);
+    assert.equal(app.toggle.getAttribute("aria-checked"),"false");
+  }
+});
+
+test("the same crease can be fixed for mobility and locked for motion independently",()=>{
+  const app=driveStudio(), {drive:d,nodes,settle,camera}=app;
+  const start=camera.points, edge=d.edges[0];
+  const check=(fixed,locked)=>{
+    settle();
+    assert.equal(camera.points,start);
+    assert.equal(d.fixedTags.hidden,!fixed);
+    assert.equal(d.tags.hidden,!locked);
+    assert.equal(d.fixedCreases().length,Number(fixed));
+    assert.equal(d.controls().length,Number(fixed || locked));
+    const n=fixed?3:4;
+    assert.equal(nodes["mobility-value"].textContent,String(n));
+    assert.ok(nodes["spectrum-note"].textContent.includes([n,n,n,n].join(" / ")));
+    if (d.selected) {
+      assert.equal(d.lockButton.getAttribute("aria-pressed"),String(locked));
+      assert.equal(d.field.disabled,fixed || locked);
+    }
+  };
+  nodes["research-info"].click();
+  app.select(0);d.lockButton.click();check(false,true);
+  const angle=d.locks.get(edge.id).angle;
+  pickSupport(app,"fix-crease",0);check(true,true);
+  assert.equal(d.locks.get(edge.id).angle,angle);
+  d.select(edge);d.lockButton.click();check(true,false);
+  nodes.undo.click();check(true,true);
+  pickSupport(app,"fix-crease",0);check(false,true);
+  d.select(edge);d.lockButton.click();check(false,false);
+  pickSupport(app,"fix-crease",0);check(true,false);
+  d.select(edge);d.lockButton.click();check(true,true);
+  d.toggleFixedCrease(edge);check(false,true);
+  nodes.undo.click();check(true,true);
+  d.unlock(edge);check(true,false);
+  d.toggleFixedCrease(edge);check(false,false);
+});
+
+test("a released initial panel moves freely, can be pinned again and keeps its pose on exit",()=>{
+  const app=driveStudio(), {camera,nodes,drive:d,aim,settle}=app;
+  const start=camera.points, projections=camera.projected.map(v=>v.slice());
+  const pin=(id)=>pickSupport(app,"fix-panel",id);
+  const count=()=>Number(nodes["mobility-value"].textContent);
+  pin(1);
+  assert.equal(camera.model.fixedFace,null);
+  assert.equal(camera.fixed.size,0);
+  assert.equal(camera.points,start);
+  assert.deepEqual(camera.projected,projections);
+  assert.equal(count(),4);
+  const [x,y]=camera.projected[0];
+  assert.ok(app.correctToward(1,[x+20,y+9]));
+  const moved=camera.points;
+  assert.ok(Math.hypot(...moved[0].map((v,i)=>v-start[0][i]))>.01);
+  assert.ok(S.edgeError(camera.model,moved)<1e-8);
+  pin(3);
+  assert.equal(count(),4);
+  assert.equal(camera.points,moved);
+  assert.deepEqual(camera.fixed,new Set(camera.model.faces[2]));
+  d.select(d.edges[2]);aim(33);
+  const folded=camera.points;
+  assert.ok(Math.abs(d.angle-33)<1e-8);
+  assert.notDeepEqual(folded[0],moved[0]);
+  for (const i of camera.model.faces[2]) assert.deepEqual(folded[i-1],moved[i-1]);
+  pin(1);assert.equal(count(),3);
+  pin(3);assert.equal(count(),4);
+  pin(1);assert.equal(camera.fixed.size,0);
+  nodes["research-toggle"].click();settle();
+  assert.equal(camera.points,folded);
+  assert.equal(camera.model.fixedFace,1);
+  assert.deepEqual(camera.fixed,new Set(camera.model.faces[0]));
+  nodes.undo.click();settle();
+  for(const [i,p] of moved.entries()) assert.ok(Math.hypot(...p.map((v,k)=>v-camera.points[i][k]))<1e-10);
+  nodes.undo.click();settle();
+  for(const [i,p] of start.entries()) assert.ok(Math.hypot(...p.map((v,k)=>v-camera.points[i][k]))<1e-10);
+  assert.ok(nodes.undo.disabled);
+});
+
+test("moving the only support preserves internal mechanisms including the last Miura and eggbox faces",()=>{
+  for (const key of ["miura","eggbox"]) {
+    const m=S.toMasters(models[key]), q=m.initialBeta, meter=S.mobilityMeter(m,S.constraints(m,null),{live:true});
+    const p=finish(meter.refine(q,S.coordinates(m,q))).points;
+    assert.equal(meter(p),1);
+    const floating=S.withFixedPanels(m,p,[],false);
+    const transformed=p.map(([x,y,z])=>[2+.6*x-.8*z,3+y,-1+.8*x+.6*z]);
+    const result=S.coordinates(floating,S.displacements(floating,transformed));
+    for(const [i,v] of result.entries()) assert.ok(Math.hypot(...v.map((x,k)=>x-transformed[i][k]))<1e-9);
+    assert.equal(S.mobilityMeter(floating,S.constraints(floating,null),{live:true})(result),1);
+    for (let id=1;id<=m.faces.length;id++) {
+      const pinned=S.withFixedPanels(floating,result,[id],id===m.fixedFace);
+      assert.equal(pinned.free,m.free);
+      assert.equal(S.mobilityMeter(pinned,S.constraints(pinned,null),{live:true})(result),1,key+" face "+id);
+    }
+  }
+});
+
+test("redundant fixed angles do not remove extra DOFs, including after support changes",()=>{
+  const app=driveStudio(), {drive:d,nodes}=app;
+  const count=()=>Number(nodes["mobility-value"].textContent);
+  pickSupport(app,"fix-panel",2);
+  assert.equal(count(),3);
+  pickSupport(app,"fix-crease",0);assert.equal(count(),3);
+  pickSupport(app,"fix-crease",1);assert.equal(count(),2);
+  pickSupport(app,"fix-panel",2);assert.equal(count(),2);
+  pickSupport(app,"fix-panel",1);assert.equal(count(),2);
+  nodes.undo.click();assert.equal(count(),2);
+  app.activateModel(models.miura);app.settle();
+  assert.equal(count(),1);
+  d.toggleFixedCrease(d.edges[0]);assert.equal(count(),0);
+  d.toggleFixedCrease(d.edges[1]);assert.equal(count(),0);
+  d.toggleFixedCrease(d.edges[0]);assert.equal(count(),0);
+  d.toggleFixedCrease(d.edges[1]);assert.equal(count(),1);
+});
+
+test("an angle fix removes one hinge DOF at 0 and both signed 180 degree endpoints",()=>{
+  const pattern=C.build({outline:[[0,0],[2,0],[2,1],[0,1]],creases:[[[1,0],[1,1]]]});
+  for(const target of [0,-180,180]) {
+    const app=driveStudio(), {drive:d,nodes,settle}=app;
+    app.activateModel(pattern);settle();
+    d.select(d.edges[0]);app.aim(target);
+    assert.ok(Math.abs(d.angle-target)<1e-8);
+    d.toggleLock();settle();
+    assert.equal(nodes["mobility-value"].textContent,"1");
+    d.toggleFixedCrease(d.edges[0]);
+    assert.equal(nodes["mobility-value"].textContent,"0");
+    assert.equal(d.locks.get(d.edges[0].id).angle,target);
+    d.unlock(d.edges[0]);
+    assert.equal(nodes["mobility-value"].textContent,"0");
+    d.toggleFixedCrease(d.edges[0]);
+    assert.equal(nodes["mobility-value"].textContent,"1");
+  }
+});
+
+test("support chips stay independent across reset, undo and normal mode",()=>{
+  const app=driveStudio(), {camera,drive:d,nodes,settle}=app;
+  let panel,fix,lock;
+  nodes["fixed-panels"].appendChild=button=>panel=button;
+  d.tags.appendChild=button=>lock=button;
+  d.fixedTags.appendChild=button=>fix=button;
+  app.select(0);d.toggleLock();settle();
+  pickSupport(app,"fix-crease",0);
+  nodes.language.click();nodes.language.click();
+  assert.match(panel.textContent,/初始面 1/);
+  assert.match(fix.textContent,/固定 P/);
+  assert.match(lock.textContent,/锁定 P/);
+  panel.click();settle();
+  assert.equal(camera.fixed.size,0);
+  assert.match(nodes.hint.textContent,/未固定节点/);
+  assert.equal(nodes["mobility-value"].textContent,"3");
+  assert.equal(d.controls().length,1);
+  const held=d.locks.get(d.edges[0].id).angle;
+  nodes.reset.click();settle();
+  assert.equal(camera.model.fixedFace,1);
+  assert.equal(d.controls().length,0);
+  assert.equal(nodes["mobility-value"].textContent,"4");
+  nodes.undo.click();settle();
+  assert.equal(camera.fixed.size,0);
+  assert.equal(d.controls().length,1);
+  assert.equal(d.locks.get(d.edges[0].id).angle,held);
+  assert.equal(nodes["mobility-value"].textContent,"3");
+  lock.click();assert.ok(d.tags.hidden && !d.fixedTags.hidden);
+  assert.equal(nodes["mobility-value"].textContent,"3");
+  fix.click();assert.ok(d.tags.hidden && d.fixedTags.hidden);
+  assert.equal(nodes["mobility-value"].textContent,"4");
+  nodes["research-toggle"].click();settle();
+  assert.match(nodes.hint.textContent,/金色方点/);
+  assert.deepEqual(camera.fixed,new Set(camera.model.faces[0]));
+  nodes["research-toggle"].click();settle();
+  assert.equal(nodes["mobility-value"].textContent,"4");
+  assert.ok(d.tags.hidden && d.fixedTags.hidden);
+});
+
+test("single panel release excludes its six rigid motions and does not erase a point support",()=>{
+  const app=driveStudio(), {camera,nodes,settle}=app;
+  const paper=C.build({outline:[[0,0],[1,0],[1,1],[0,1]],creases:[]});
+  nodes.model.value="custom";
+  app.activateModel(paper);settle();
+  assert.equal(nodes["fix-panel"].disabled,false);
+  pickSupport(app,"fix-panel",1);
+  assert.equal(camera.fixed.size,0);
+  assert.match(nodes.hint.textContent,/未固定节点/);
+  assert.equal(nodes["mobility-value"].textContent,"0");
+  nodes.undo.click();settle();
+  assert.equal(camera.fixed.size,4);
+  assert.equal(nodes["mobility-value"].textContent,"0");
+  app.activateModel(models.resch);settle();
+  assert.deepEqual([...camera.fixed],[camera.model.fixedNode]);
+  assert.equal(nodes["fixed-panels"].hidden,false);
+  assert.equal(nodes["panel-total"].textContent,"固定节点 1");
+  assert.equal(nodes["mobility-value"].textContent,"5");
+});
+
+test("full turns on a floating Miura sheet still reach the coplanar branch",()=>{
+  const app=driveStudio("miura"), {camera,drive:d,nodes,settle,aim}=app;
+  settle();
+  pickSupport(app,"fix-panel",camera.model.fixedFace);
+  assert.equal(camera.fixed.size,0);
+  const lead=d.edges[0], count=()=>Number(nodes["mobility-value"].textContent);
+  d.select(lead);
+  for (const goal of [35,145,180,110,0,-70,-180]) {
+    aim(goal);
+    const endpoint=goal%180===0;
+    assert.ok(Math.abs(d.angle-goal)<1e-7);
+    assert.equal(count(),endpoint?6:1);
+    assert.ok(S.edgeError(camera.model,camera.points)<1e-8);
+    if (!endpoint) continue;
+    d.toggleLock();settle();
+    assert.equal(count(),6);
+    d.toggleFixedCrease(lead);assert.equal(count(),5);
+    d.toggleFixedCrease(lead);assert.equal(count(),6);
+    d.toggleLock();settle();
+  }
+});
+
+test("Miura followers with opposite natural increments conflict but equal increments can move",()=>{
+  const app=driveStudio("miura"), {drive:d,camera,aim,settle}=app;
+  settle();
+  const find=(a,b)=>d.edges.find(e=>e.a===a && e.b===b);
+  const lead=find(2,7),opposite=find(3,8),parallel=find(4,9);
+  const original=camera.points;
+  d.select(opposite);const other=d.angle;
+  d.select(lead);const goal=d.angle+5;
+  d.toggle(opposite);aim(goal);
+  assert.equal(d.note,"groupConflict");
+  assert.equal(camera.points,original);
+  d.select(lead);d.toggle(parallel);aim(goal);
+  assert.equal(d.note,"");
+  assert.ok(Math.abs(d.angle-goal)<1e-7);
+  d.select(opposite);
+  assert.ok(Math.abs(d.angle-(other-5))<1e-7);
+});
+
+function settleEntry(app) {
+  for(let i=0;i<1000 && app.frames.size;i++) app.tick();
+  assert.equal(app.frames.size,0);
+}
+
+test("research entry calibrates a mixed sheet without automatically starting a second-order job",()=>{
+  const app=studio(undefined,.025), {nodes,camera,canvas,frames}=app;
+  canvas.clientWidth=1000;canvas.clientHeight=800;
+  nodes.model.change("checker");
+  const [x,y]=camera.projected[132];
+  const flat=camera.points;
+  app.correctToward(133,[x,y+1]);
+  assert.notEqual(camera.points,flat);
+  const loose=camera.points;
+  const button=nodes["second-order"], panel=nodes["compat-panel"];
+  assert.ok(button.disabled);
+  nodes["research-toggle"].click();
+  if(frames.size)assert.ok(button.disabled);
+  settleEntry(app);
+  assert.notEqual(camera.points,loose);
+  assert.equal(button.disabled,false);
+  assert.ok(nodes["research-quality"].hidden);
+  assert.equal(nodes["research-quality"].textContent,"");
+  assert.equal(button.querySelector("span").textContent,"核验（高阶相容方程数）");
+  assert.ok(panel.hidden);
+  const meter=S.mobilityMeter(camera.model,S.constraints(camera.model,null),{live:true});
+  meter(camera.points);
+  assert.ok(meter.details.rms<=1e-12 && meter.details.peak<=5e-11);
+  button.click();
+  assert.equal(frames.size,1);
+  assert.equal(panel.getAttribute("aria-busy"),"true");
+  button.click();
+  assert.ok(panel.hidden);
+  assert.equal(frames.size,0);
+  button.click();
+  nodes.model.change("miura");
+  settleEntry(app);
+  assert.ok(panel.hidden);
+  assert.equal(button.getAttribute("aria-expanded"),"false");
+});
+
+test("every accepted catch-up and reversal on the mixed sheet passes the visible precision gates",()=>{
+  const app=studio(undefined,.5), {camera,canvas,nodes}=app;
+  canvas.clientWidth=1000;canvas.clientHeight=800;
+  nodes.model.change("checker");
+  nodes["research-toggle"].click();settleEntry(app);
+  const start=camera.points, draw=camera.draw.bind(camera);
+  const meter=S.mobilityMeter(camera.model,S.constraints(camera.model,null),{live:true});
+  let previous=start,count=0;
+  const invalid=[];
+  camera.draw=()=>{
+    if(previous!==camera.points){
+      previous=camera.points;count++;
+      meter(previous);
+      if(!meter.details?.withinTolerance || nodes["second-order"].disabled || !nodes["compat-panel"].hidden)
+        invalid.push({count,details:meter.details});
+    }
+    draw();
+  };
+  const [x,y]=camera.projected[136];
+  canvas.pointer("pointerdown",x,y);
+  for(const d of [1,2,3,4,5,6,3,0,-1]) {
+    canvas.pointer("pointermove",x,y+d);settleEntry(app);
+  }
+  canvas.pointer("pointerup",x,y-1);settleEntry(app);
+  assert.ok(count>6);
+  assert.deepEqual(invalid,[]);
+  nodes.undo.click();settleEntry(app);
+  assert.deepEqual(camera.points,start);
+  assert.ok(nodes.undo.disabled);
+});
+
+test("only independent counts are shown and Escape leaves pose and undo intact",()=>{
+  const app=studio(), {nodes,camera}=app;
+  const m=S.toMasters(models.squaretwist);
+  app.activateModel({...m,initialBeta:new Float64Array(3*m.free)});
+  nodes["research-toggle"].click();settleEntry(app);
+  const start=camera.points, panel=nodes["compat-panel"];
+  nodes["second-order"].click();settleEntry(app);
+  assert.equal(panel.getAttribute("aria-busy"),"false");
+  assert.equal(nodes["mobility-value"].textContent,"4");
+  assert.equal(nodes["mobility-label"].textContent,"一阶自由度");
+  assert.equal(nodes["compat-second-label"].textContent,"二阶方程");
+  assert.match(nodes["compatibility-note"].textContent,/系数矩阵的秩/);
+  assert.equal(nodes["compat-count"].textContent,"4");
+  assert.equal(nodes["compat-third"].textContent,"—");
+  assert.equal(nodes["compat-fourth"].textContent,"—");
+  assert.ok(nodes["compat-status"].hidden);
+  assert.equal(nodes["compat-status"].textContent,"");
+  nodes.language.click();
+  assert.equal(nodes["compat-third-label"].textContent,"3rd order");
+  assert.equal(nodes["compat-count"].textContent,"4");
+  assert.ok(nodes["compat-status"].hidden);
+  assert.equal(nodes["compat-status"].textContent,"");
+  assert.ok(app.key("Escape"));
+  assert.ok(panel.hidden && !nodes["research-panel"].hidden);
+  assert.equal(camera.points,start);
+  assert.ok(nodes.undo.disabled);
+});
+
+test("compatibility includes fixed creases, ignores editor locks and clears stale counts",()=>{
+  const {nodes,drive,settle}=driveStudio();
+  const panel=nodes["compat-panel"];
+  const run=(count)=>{
+    nodes["second-order"].click();settle();
+    assert.equal(panel.hidden,false);
+    assert.equal(nodes["mobility-value"].textContent,String(count));
+    for(const id of ["compat-count","compat-third","compat-fourth"])assert.equal(nodes[id].textContent,"0");
+    assert.ok(nodes["compat-status"].hidden);
+  };
+  const edge=drive.edges[0];
+  drive.select(edge);drive.toggleLock();settle();
+  run(4);
+  drive.toggleFixedCrease(edge);settle();
+  assert.ok(panel.hidden);
+  run(3);
+  nodes.undo.click();settle();
+  assert.ok(panel.hidden);
+  run(4);
+  nodes["research-toggle"].click();settle();
+  assert.ok(panel.hidden && nodes["second-order"].disabled);
+});
+
+function enterAfterDrag(app,drag) {
+  const button=app.nodes["research-toggle"];
+  if(!app.nodes["research-panel"].hidden) button.click();
+  drag();
+  const {camera,nodes}=app, pose=camera.points;
+  const meter=S.mobilityMeter(camera.model,S.constraints(camera.model,null),{live:true});
+  const old=meter(pose), needed=!meter.details.withinTolerance;
+  button.click();settleEntry(app);
+  assert.equal(nodes["research-panel"].hidden,false);
+  assert.equal(pose!==camera.points,needed);
+  assert.equal(String(meter(camera.points)),nodes["mobility-value"].textContent);
+  assert.ok(meter.details.rms<=1e-12 && meter.details.peak<=5e-11);
+  assert.equal(meter.details.cutoff,1e-5);
+  return {old,pose};
+}
+
 test("near-flat Miura and square twist fold and undo with contact off",()=>{
   const app=studio(), {nodes,camera}=app;
   for (const key of ["miura","squaretwist"]) {
@@ -298,6 +2145,332 @@ test("near-flat Miura and square twist fold and undo with contact off",()=>{
     nodes.undo.click();
     assert.deepEqual(camera.points,flat,key);
   }
+});
+
+test("entry tightens noisy Miura and square twist poses before reporting mobility",()=>{
+  for (const [key,flat] of [["miura",6],["squaretwist",4]]) {
+    const app=studio(), {nodes,camera}=app;
+    const m=S.toMasters(models[key]);
+    app.activateModel({...m,initialBeta:new Float64Array(3*m.free)});
+    const initial=camera.points;
+    nodes["research-toggle"].click();
+    assert.equal(camera.points,initial);
+    assert.ok(nodes.undo.disabled);
+    assert.equal(nodes["mobility-value"].textContent,String(flat));
+    const [x,y]=camera.projected[0];
+    const {old,pose}=enterAfterDrag(app,()=>app.correctToward(1,[x,y+2]));
+    assert.equal(old,0);
+    assert.ok(S.edgeError(m,pose)>1e-6);
+    const error=S.edgeError(m,camera.points);
+    assert.ok(error<1e-10,key);
+    assert.equal(nodes["rigidity-value"].textContent,error.toExponential(2),key);
+    assert.equal(nodes["mobility-value"].textContent,"1",key);
+    const refined=camera.points;
+    nodes["research-info"].click();settleEntry(app);
+    assert.match(nodes["rank-note"].textContent,/RMS/);
+    assert.equal(camera.points,refined);
+    nodes["research-info"].click();
+    nodes.undo.click();
+    assert.deepEqual(camera.points,pose);
+    assert.equal(nodes["research-panel"].hidden,true);
+    nodes.undo.click();
+    assert.deepEqual(camera.points,initial);
+  }
+});
+
+test("research drags from flat keep a single resolved direction on both small sheets",()=>{
+  for(const [key,flat] of [["miura",6],["squaretwist",4]]) {
+    const app=studio(), {nodes,camera}=app;
+    const m=S.toMasters(models[key]), meter=S.mobilityMeter(m,S.constraints(m,null));
+    app.activateModel({...m,initialBeta:new Float64Array(3*m.free)});
+    nodes["research-toggle"].click();
+    assert.equal(nodes["mobility-value"].textContent,String(flat));
+    for(let j=0;j<10;j++) {
+      const [x,y]=camera.projected[0], prev=camera.points;
+      app.correctToward(1,[x,y+2]);
+      assert.notEqual(camera.points,prev);
+      assert.equal(meter(camera.points),1,key);
+      assert.equal(nodes["mobility-value"].textContent,"1");
+      assert.ok(meter.details.withinTolerance);
+      assert.ok(meter.details.rms<=1e-12 && meter.details.peak<=5e-11);
+    }
+    assert.ok(meter.angles.rms>1);
+    nodes["research-info"].click();
+    assert.match(nodes["rank-note"].textContent,/峰值/);
+    nodes.reset.click();
+    nodes["research-toggle"].click();
+    const normal=studio();
+    normal.activateModel({...m,initialBeta:new Float64Array(3*m.free)});
+    assert.deepEqual(app.camera.points,normal.camera.points);
+    for(const a of [app,normal]) {
+      const [x,y]=a.camera.projected[0];
+      a.correctToward(1,[x+3,y+2]);
+    }
+    assert.deepEqual(app.camera.points,normal.camera.points);
+  }
+});
+
+test("entry is atomic, interruptible and restores the ordinary pose on undo",()=>{
+  for(const action of ["finish","cancel","switch","undo","escape"]) {
+    const app=studio(undefined,15),{nodes,camera,canvas}=app;
+    canvas.clientWidth=1000;canvas.clientHeight=800;
+    nodes.model.change("checker");
+    const initial=camera.points;
+    const [x,y]=camera.projected[132];
+    app.correctToward(133,[x,y+1]);
+    const old=camera.points;
+    assert.notEqual(old,initial);
+    nodes["research-toggle"].click();
+    app.tick();
+    assert.equal(camera.points,old);
+    assert.equal(nodes["research-panel"].getAttribute("aria-busy"),"true");
+    assert.ok(!camera.drive && nodes["contact-toggle"].disabled);
+    canvas.pointer("pointerdown",x,y);
+    canvas.pointer("pointermove",x,y+50);
+    canvas.pointer("pointerup",x,y+50);
+    if(action==="cancel") nodes["research-toggle"].click();
+    if(action==="switch") nodes.model.change("tray");
+    if(action==="undo") nodes.undo.click();
+    if(action==="escape") app.key("Escape");
+    settleEntry(app);
+    assert.equal(nodes["research-panel"].getAttribute("aria-busy"),"false");
+    assert.ok(!nodes["contact-toggle"].disabled);
+    if(action==="switch") {
+      assert.equal(nodes["mobility-value"].textContent,"4");
+      assert.ok(nodes.undo.disabled);
+      continue;
+    }
+    if(action==="finish") {
+      assert.notEqual(camera.points,old);
+      assert.equal(nodes["mobility-value"].textContent,"26");
+      nodes.undo.click();
+    }
+    assert.ok(nodes["research-panel"].hidden);
+    assert.deepEqual(camera.points,old);
+    nodes.undo.click();
+    assert.deepEqual(camera.points,initial);
+    assert.ok(nodes.undo.disabled);
+  }
+});
+
+test("changing precision cancels an in-flight drag before it can publish or create undo history",()=>{
+  for(const strict of [false,true]) {
+    const app=studio(undefined,15), {canvas,camera,nodes}=app;
+    nodes.model.change("checker");
+    if(strict) nodes["research-toggle"].click();
+    const before=camera.points, [x,y]=camera.projected[132];
+    canvas.pointer("pointerdown",x,y);
+    canvas.pointer("pointermove",x,y+4);
+    app.tick();
+    assert.equal(app.frames.size,1);
+    assert.equal(camera.points,before);
+    nodes["research-toggle"].click();
+    app.tick();
+    assert.equal(app.frames.size,0);
+    assert.equal(camera.points,before);
+    assert.ok(nodes.undo.disabled);
+    assert.equal(nodes["research-panel"].hidden,strict);
+  }
+});
+
+test("strict research mode measures the actual displayed large-sheet pose at the original cutoff",()=>{
+  for(const key of ["checker","cloth"]) {
+    const app=studio(undefined,.001), {nodes,camera,canvas}=app;
+    canvas.clientWidth=1000; canvas.clientHeight=800;
+    if(key==="checker") nodes.model.change(key);
+    else app.activateModel(new Function("const FOLD_MODELS={};"+read("cloth.js")
+      .replace("fold: 40","fold: 0")+";return FOLD_MODELS.cloth")());
+    const m=camera.model, meter=S.mobilityMeter(m,S.constraints(m,null));
+    nodes["research-toggle"].click();
+    const id=key==="checker"?133:1, start=camera.projected[id-1][1];
+    for(let j=0;j<3;j++) {
+      const [x,y]=camera.projected[id-1],prev=camera.points;
+      app.correctToward(id,[x,y+1]);
+      assert.notEqual(camera.points,prev);
+      const dof=meter(camera.points);
+      assert.equal(nodes["mobility-value"].textContent,String(dof));
+      assert.ok(dof>0 && dof<meter.flat);
+      assert.equal(meter.details.cutoff,1e-5);
+      assert.ok(meter.details.rms<=1e-12 && meter.details.peak<=5e-11);
+      assert.ok(meter.details.withinTolerance);
+    }
+    assert.ok(camera.projected[id-1][1]-start>.01);
+    nodes["research-info"].click();
+    assert.match(nodes["rank-note"].textContent,/RMS ≤ 10⁻¹²/);
+    nodes.language.click();
+    assert.match(nodes["rank-note"].textContent,/Research drags require/);
+  }
+});
+
+test("checker shows only the current measurements and scans cutoffs on demand",()=>{
+  const app=studio(undefined,.001), control=studio(undefined,.001);
+  for(const instance of [app,control]) {
+    instance.canvas.clientWidth=1000; instance.canvas.clientHeight=800;
+    instance.nodes.model.change("checker");
+  }
+  const {nodes}=app;
+  nodes["research-toggle"].click();
+  assert.equal(nodes["mobility-value"].textContent,"94");
+  for(const name of ["rank-warning","rank-check","rank-report","flat-value","angle-value","angle-history","trend-note","flat-note"]) {
+    assert.equal(nodes[name],undefined);
+    assert.ok(!read("index.html").includes('id="'+name+'"'));
+  }
+  for(const instance of [app,control]) {
+    const [x,y]=instance.camera.projected[132];
+    if(instance===app) enterAfterDrag(app,()=>instance.correctToward(133,[x,y+1]));
+    else instance.correctToward(133,[x,y+1]);
+  }
+  assert.notDeepEqual(app.camera.points,control.camera.points);
+  assert.equal(nodes["mobility-value"].textContent,"26");
+  assert.equal(app.frames.size,0);
+  nodes["research-info"].click();
+  assert.match(nodes["rank-note"].textContent,/RMS 为 2\.\d\de‑13/);
+  for(let i=0;i<50 && app.frames.size;i++) app.tick();
+  assert.match(nodes["spectrum-note"].textContent,/23 \/ 26 \/ 74 \/ 94/);
+  nodes.language.click();
+  assert.match(nodes["rank-note"].textContent,/Relative length error/);
+  assert.match(nodes["spectrum-note"].textContent,/Counts at/);
+  app.key("ArrowLeft");
+  assert.equal(nodes["mobility-value"].textContent,"26");
+  nodes.undo.click();
+  assert.deepEqual(app.camera.points,control.camera.points);
+  nodes.undo.click();
+  nodes["research-toggle"].click();
+  assert.equal(nodes["mobility-value"].textContent,"94");
+  assert.doesNotMatch(nodes["spectrum-note"].textContent,/74 \/ 94/);
+  for(let i=0;i<50 && app.frames.size;i++) app.tick();
+  assert.match(nodes["spectrum-note"].textContent,/94 \/ 94 \/ 94 \/ 94/);
+});
+
+test("the large cloth distinguishes a flat drag from a small resolved fold",()=>{
+  const app=studio(undefined,.001);
+  app.canvas.clientWidth=1000; app.canvas.clientHeight=800;
+  app.nodes["research-toggle"].click();
+  for (const angle of [0,.01]) {
+    const cloth=new Function("const FOLD_MODELS={};\n"+
+      read("cloth.js").replace("fold: 40","fold: "+angle)+"\nreturn FOLD_MODELS.cloth;")();
+    app.activateModel(cloth);
+    const value=()=>Number(app.nodes["mobility-value"].textContent);
+    assert.equal(value(),angle===0 ? 622 : 108);
+    const {old}=enterAfterDrag(app,()=>{
+      for (let j=0;j<5;j++) {
+        const [x,y]=app.camera.projected[0];
+        app.correctToward(1,[x,y+1]);
+      }
+    });
+    if (angle===0) {
+      assert.equal(old,598);
+      assert.ok(value()>93 && value()<old);
+    } else {
+      assert.ok(value()>=93 && value()<150);
+      // A horizontal displacement at P405 tilts many distant triangles.
+      // The correction does not systematically undo the existing pleats.
+      app.activateModel(cloth);
+      const [x,y]=app.camera.projected[404];
+      enterAfterDrag(app,()=>app.correctToward(405,[x+1,y]));
+      assert.ok(value()>=93 && value()<150);
+    }
+  }
+});
+
+test("keyboard input near the pinned checker face never widens the cutoff",()=>{
+  const app=studio(undefined,.001), {canvas,nodes}=app;
+  canvas.clientWidth=777; canvas.clientHeight=901;
+  nodes.model.change("checker");
+  nodes["research-toggle"].click();
+  app.key("]");
+  assert.equal(app.camera.selected,1);
+  const {old}=enterAfterDrag(app,()=>app.key("ArrowUp"));
+  assert.ok(!nodes.undo.disabled);
+  const value=Number(nodes["mobility-value"].textContent);
+  assert.equal(old,6);
+  assert.equal(value,29);
+  nodes.undo.click();nodes.undo.click();
+  nodes["research-toggle"].click();
+  assert.equal(nodes["mobility-value"].textContent,"94");
+});
+
+test("a live meter skips the development, trend and copy check without changing the measured pose",()=>{
+  const app=studio(), {nodes,camera}=app;
+  app.canvas.clientWidth=1000; app.canvas.clientHeight=800;
+  nodes.model.change("checker");
+  const [x,y]=camera.projected[132];
+  app.correctToward(133,[x,y+1]);
+  const pose=camera.points.map(p=>p.slice());
+  const rows=S.constraints(camera.model,null);
+  const live=S.mobilityMeter(camera.model,rows,{live:true}), offline=S.mobilityMeter(camera.model,rows);
+  assert.equal(live(camera.points),4);
+  assert.equal(offline(camera.points),4);
+  for(const key of ["rms","peak","cutoff","withinTolerance"]) assert.equal(live.details[key],offline.details[key]);
+  for(const key of ["flat","angles","recheck"]) assert.ok(!(key in live));
+  const scan=finish(live.spectrum(camera.points));
+  assert.deepEqual(scan,{counts:[4,4,31,81]});
+  assert.equal(finish(offline.recheck(camera.points)).dof,26);
+  assert.deepEqual(camera.points,pose);
+  nodes["research-toggle"].click();settleEntry(app);
+  assert.equal(nodes["mobility-value"].textContent,"26");
+});
+
+test("closing notes, changing poses or disabling research cancels the pending spectrum scan",()=>{
+  for (const action of ["research-info","undo","research-toggle","model"]) {
+    const app=studio(), {nodes,camera}=app;
+    app.canvas.clientWidth=1000; app.canvas.clientHeight=800;
+    nodes["research-notes"].hidden=true;
+    nodes.model.change("checker");
+    const [x,y]=camera.projected[132];
+    app.correctToward(133,[x,y+1]);
+    nodes["research-toggle"].click();settleEntry(app);
+    nodes["research-info"].click();
+    app.tick();
+    assert.equal(app.frames.size,1);
+    const pending=[...app.frames.keys()][0];
+    if (action==="model") nodes.model.change("tray");
+    else nodes[action].click();
+    assert.ok(!app.frames.has(pending));
+    for(let i=0;i<80 && app.frames.size;i++) app.tick();
+    assert.equal(app.frames.size,0);
+    assert.doesNotMatch(nodes["spectrum-note"].textContent,/74 \/ 94/);
+    if(action==="research-info") {
+      nodes["research-info"].click();
+      assert.equal(app.frames.size,1);
+    }
+  }
+});
+
+test("research mode follows only displayed poses, across drags, undo, drawing and reset",()=>{
+  const data=new Map(), storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const app=studio(storage), {nodes,camera}=app;
+  const toggle=nodes["research-toggle"], panel=nodes["research-panel"];
+  const values=()=>[nodes["mobility-value"].textContent,nodes["rigidity-value"].textContent];
+  assert.ok(panel.hidden);
+  nodes.model.change("checker");
+  toggle.click();
+  assert.equal(panel.hidden,false);
+  assert.deepEqual(values(),["94","0"]);
+  const [x,y]=camera.projected[24];
+  app.correctToward(25,[x+12,y-32]);
+  const error=S.edgeError(camera.model,camera.points);
+  assert.ok(error>0);
+  assert.equal(values()[1],error.toExponential(2));
+  assert.ok(Number(values()[0])<94);
+  nodes.undo.click();
+  assert.deepEqual(values(),["94","0"]);
+  nodes.model.change("custom");
+  assert.ok(panel.hidden && toggle.hidden);
+  nodes.model.change("tray");
+  assert.equal(panel.hidden,false);
+  assert.equal(values()[0],"4");
+  nodes.reset.click();
+  nodes.language.click();
+  assert.equal(nodes["mobility-label"].textContent,"First-order DOF");
+  assert.equal(nodes["rigidity-label"].textContent,"Rigidity error");
+  assert.equal(studio(storage).nodes["research-panel"].hidden,false);
+  toggle.click();
+  const last=values();
+  nodes.model.change("stack");
+  assert.ok(panel.hidden);
+  assert.deepEqual(values(),last);
+  assert.ok(studio(storage).nodes["research-panel"].hidden);
 });
 
 test("drawings select sweep deduplication by vertex count on activation and contact toggle",()=>{
@@ -1520,7 +3693,7 @@ function recordFills(camera) {
   let path=[];
   ctx.beginPath=()=>{path=[];};
   ctx.moveTo=ctx.lineTo=(x,y)=>path.push([x,y]);
-  ctx.fill=()=>{if(path.length>=3) fills.push({path,fill:ctx.fillStyle});};
+  ctx.fill=rule=>{if(path.length>=3) fills.push({path,fill:ctx.fillStyle,rule});};
   return fills;
 }
 
@@ -1572,18 +3745,127 @@ test("crossing panels exchange the lit side at the intersection if contact is of
   for (const v of both) assert.ok(Math.abs(v-.5)<1e-10);
 });
 
+test("the folded Resch pose hides shadows on the reverse side of each panel",()=>{
+  const app=studio(),cam=app.camera;
+  app.nodes.model.change("resch");
+  cam.points=JSON.parse(readFileSync(join(__dirname,"fixtures","resch-shadow.json"),"utf8"));
+  cam.draw();
+  const all=cam.masks, fills=recordFills(cam);
+  const draw=masks=>{
+    cam.masks=masks;fills.length=0;cam.draw();
+    return fills.slice();
+  };
+  // At the default oblique view these six receivers face away from
+  // the light. Turning the camera around swaps which side is visible.
+  const back=new Set([3,8,9,13,20,23]);
+  assert.equal(all.size,15);
+  for(const reverse of [false,true]) {
+    const visible=new Map([...all].filter(([p])=>back.has(p.owner)===reverse));
+    const actual=draw(all);
+    assert.ok(actual.some(f=>f.rule==="evenodd"));
+    assert.equal(actual.filter(f=>!f.rule && f.fill.startsWith("rgb(")).length,cam.model.faces.length);
+    assert.deepEqual(actual,draw(visible));
+    cam.yaw+=Math.PI;cam.pitch=-cam.pitch;
+  }
+});
+
+test("the partial shadow outline omits internal cuts and preserves enclosed holes",()=>{
+  // A rectangular bite in a corner splits the remainder into two
+  // polygons. Only the outer L-shaped outline should reach the canvas.
+  const base=projectedQuad(0,1,0), top=projectedQuad(0,.6,.5);
+  top[2][1]-=.65;top[3][1]-=.65;
+  const patches=[{ids:[1,2,3,4],owner:1},{ids:[5,6,7,8],owner:2}];
+  const mask=shadowApi.panelShadows(patches,base.concat(top),2).get(patches[0]);
+  assert.equal(mask.length,1);
+  assert.ok(mask[0].some((u,i)=>!(i%2) && Math.abs(u-.25)<1e-10 && Math.abs(mask[0][i+1]-.35)<1e-10));
+  assert.ok(Math.abs(litFraction(mask)-.79)<1e-10);
+  const inner=top.map(([x,y,z])=>[x+.2,y+.3,z]);
+  const hole=shadowApi.panelShadows(patches,base.concat(inner),2).get(patches[0]);
+  assert.equal(hole.length,2);
+  assert.ok(Math.abs(litFraction(hole)-.79)<1e-10);
+});
+
+test("flipping coincident panels shows the opposite layer without self-shadowing",()=>{
+  const {camera:cam}=studio(),fills=recordFills(cam);
+  const m=sheets(plate,plate.slice().reverse());
+  cam.model={...m,fixedFace:1};cam.points=m.vertices;
+  // Use the temporary hover highlight to distinguish otherwise identical layers.
+  cam.panelPreview=1;
+  for (const pitch of [.8,-.8]) {
+    fills.length=0;cam.pitch=pitch;cam.draw();
+    assert.equal(cam.masks.size,0);
+    const paper=fills.filter(p=>p.fill.startsWith("rgb("));
+    assert.equal(paper.length,2);
+    const [r,g]=paper[1].fill.match(/\d+/g).map(Number);
+    assert.equal(r>g,pitch<0);
+  }
+});
+
+test("looking against the light hides full and partial shadows on small and dense sheets",()=>{
+  const app=studio(),cam=app.camera,fills=recordFills(cam);
+  for(const model of [models.stack,foldedChecker("checker-tight")]) {
+    app.activateModel(model);
+    const masks=cam.masks;
+    assert.ok(masks.size>0);
+    cam.yaw=Math.atan2(-1.12,-.47);
+    cam.pitch=-Math.atan2(1,Math.hypot(1.12,.47));
+    fills.length=0;cam.draw();
+    assert.equal(cam.masks,masks);
+    assert.equal(fills.some(p=>p.rule==="evenodd"),false);
+    const back=fills.map(p=>p.fill);
+    cam.masks=new Map();fills.length=0;cam.draw();
+    assert.deepEqual(fills.map(p=>p.fill),back);
+    cam.masks=masks;
+    cam.yaw+=Math.PI;cam.pitch=-cam.pitch;
+    fills.length=0;cam.draw();
+    assert.ok(fills.some(p=>p.rule==="evenodd"));
+  }
+});
+
+test("the occluded part of matte paper never receives the direct highlight",()=>{
+  const {camera:cam}=studio(),fills=recordFills(cam);
+  const base=projectedQuad(0,1,0);
+  function render(width,pitch,flip) {
+    const m=sheets(base,projectedQuad(0,width,.5));
+    if(flip) m.faces[0].reverse();
+    cam.model={...m,fixedFace:1};cam.points=m.vertices;
+    cam.yaw=Math.atan2(-1.12,-.47);cam.pitch=pitch;
+    fills.length=0;cam.draw();
+    const [x,y]=cam.projected[0];
+    const paper=fills.find(p=>p.path.length===4 && p.path.some(([u,v])=>u===x && v===y));
+    return {base:paper.fill,mask:fills.find(p=>p.rule==="evenodd")?.fill};
+  }
+  const specular=Math.atan2(1,Math.hypot(1.12,.47));
+  for(const flip of [false,true]) {
+    const flat=render(.45,Math.PI/2,flip),gloss=render(.45,specular,flip);
+    assert.notEqual(flat.base,gloss.base);
+    assert.ok(gloss.mask);
+    assert.equal(gloss.mask,flat.mask);
+    assert.equal(gloss.mask,render(1,specular,flip).base);
+    assert.equal(gloss.mask,render(1,Math.PI/2,flip).base);
+    assert.equal(render(.45,-specular,flip).mask,undefined);
+  }
+});
+
 test("a pose keeps its light cache across camera motion, but a replacement pose invalidates it",()=>{
   const app=contactStudio(),cam=app.camera;
   app.nodes.model.change("stack");
-  const g=app.guard(),pose=cam.points,first=cam.masks;
+  const pose=cam.points,first=cam.masks;
+  assert.ok(app.guard());
   assert.ok(first.size>0);
   cam.yaw+=1.3;cam.pitch=-.7;cam.zoom*=1.5;cam.draw();
   assert.equal(cam.masks,first);
   const projected=cam.projected,visible=cam.visible;
+  const guard=app.guard();
   app.nodes.language.click();
   assert.equal(app.nodes.language.textContent,"中文");
   assert.equal(cam.masks,first);
-  assert.equal(app.guard(),g);assert.equal(cam.points,pose);
+  assert.equal(app.guard(),guard);assert.equal(cam.points,pose);
+  assert.deepEqual(cam.projected,projected);assert.deepEqual(cam.visible,visible);
+  app.nodes["research-toggle"].click();cam.draw();
+  assert.equal(app.nodes["research-panel"].hidden,false);
+  assert.equal(cam.masks,first);
+  assert.equal(app.guard(),null);assert.equal(cam.points,pose);
   assert.deepEqual(cam.projected,projected);assert.deepEqual(cam.visible,visible);
   cam.points=pose.map(p=>p.slice());cam.draw();
   assert.notEqual(cam.masks,first);assert.deepEqual(cam.masks,first);
@@ -1600,7 +3882,7 @@ test("a user-built folded flap casts a partial shadow and opening it removes the
   cam.points=m.vertices.map(([x,y,z])=>x<0?[x*.5,y,-x*Math.sqrt(.75)]:[x,y,z]);
   const fills=recordFills(cam);
   cam.draw();assert.ok(cam.masks.size>0);
-  assert.ok(fills.some(p=>p.fill.startsWith("#") && p.path.length>4));
+  assert.ok(fills.some(p=>p.rule==="evenodd" && p.path.length>4));
   for (const p of cam.masks.keys()) assert.equal(p.owner,m.fixedFace);
   cam.points=m.vertices;cam.draw();assert.equal(cam.masks.size,0);
 });
@@ -1696,7 +3978,7 @@ test("turned-over faces share a single ground silhouette and cast no shadow belo
   assert.equal(shadows().length,0);
 });
 
-test("underside lighting keeps the crease pattern and fixed panel legible on rotation",()=>{
+test("fixed and free panels use the same paper palette on both sides",()=>{
   const app=studio(), {camera}=app, fills=recordFills(camera);
   const drawing=C.build({outline:[[0,0],[2,0],[2,1],[0,1]],creases:[[[1,0],[1,1]]]});
   function colors(pitch) {
@@ -1704,17 +3986,17 @@ test("underside lighting keeps the crease pattern and fixed panel legible on rot
     fills.length=0;
     camera.draw();
     const rgb=fills.filter(p=>p.fill.startsWith("rgb(")).map(p=>p.fill.match(/\d+/g).map(Number));
-    const paper=rgb.find(([r,g])=>r<g), gold=rgb.find(([r,g])=>r>g);
-    assert.ok(paper && gold);
-    return {paper,gold};
+    assert.ok(rgb.length>=2 && rgb.every(([r,g])=>r<g));
+    assert.ok(rgb.every(c=>c.join()===rgb[0].join()));
+    return rgb[0];
   }
   for (const model of [models.checker,drawing]) {
     app.activateModel(model);
     const top=colors(.9), bottom=colors(-.9);
     // The same geometry is reused. The underside should be a little
     // darker than the top while staying well above the dark outlines.
-    assert.ok(bottom.paper[1]>=165 && bottom.gold[1]>=155);
-    assert.ok(top.paper[1]>bottom.paper[1] && top.paper[1]-bottom.paper[1]<35);
+    assert.ok(bottom[1]>=165);
+    assert.ok(top[1]>bottom[1] && top[1]-bottom[1]<35);
     assert.deepEqual(colors(.9),top);
   }
 });
@@ -1755,7 +4037,7 @@ test("a dense sheet can split a crossing locally when contact is off",()=>{
   camera.points=vertices;
   camera.yaw=0;camera.pitch=Math.PI/2;
   camera.draw();
-  // Ignore the separate translucent shadow fills when checking paper order.
+  // Ignore the separate shadow masks when checking paper order.
   const paper=fills.filter(f=>f.path.length<=4 && f.fill.startsWith("rgb("));
   assert.equal(paper.length,faces.length+1);
   const [under,middle,over]=paper.slice(-3);
@@ -2315,13 +4597,21 @@ test("holding a grip, re-gripping and balancing a rigid wing do not add phantom 
   assert.ok(nodes.undo.disabled);
 });
 
-test("two grips on the eight layers transmit pressure and respect the full contact sweep",()=>{
+for(const research of [false,true])
+test("two grips on the eight layers transmit pressure and respect the full contact sweep"+(research?" in research mode":""),()=>{
   const app=studio(undefined,.001), {canvas,camera,nodes}=app;
   nodes.model.change("stack");
+  const original=camera.points;
+  if(research){
+    nodes["research-toggle"].click();settleEntry(app);
+    assert.equal(app.guard(),null);
+    app.toggle.click();
+  }
   canvas.clientWidth=390;canvas.clientHeight=844;camera.draw();
   assert.ok(app.guard());
   const start=camera.points, zoom=camera.zoom, m=camera.model;
   const ref=new FoldContact(m,start,m.vertices);
+  const meter=research && S.mobilityMeter(m,S.constraints(m,null));
   const touch=(type,id,[x,y],dy=0)=>canvas.pointer("pointer"+type,x,y+dy,id,"touch");
   const a=camera.projected[1], b=camera.projected[7];
   touch("down",1,a);touch("down",2,b);
@@ -2332,6 +4622,10 @@ test("two grips on the eight layers transmit pressure and respect the full conta
     app.tick();
     pushed ||= app.hint()==="push";
     assert.ok(S.edgeError(m,camera.points)<=1e-4);
+    if(research && prev!==camera.points) {
+      assert.equal(String(meter(camera.points)),nodes["mobility-value"].textContent);
+      assert.equal(meter.details.canRecheck,false);
+    }
     assert.equal(finish(ref.limit(prev,camera.points,false,true)).fraction,1);
   }
   assert.ok(pushed && !app.frames.size);
@@ -2343,6 +4637,10 @@ test("two grips on the eight layers transmit pressure and respect the full conta
   touch("up",1,a,3);touch("up",2,b,-4);
   nodes.undo.click();
   assert.deepEqual(camera.points,start);
+  if(research) {
+    nodes.undo.click();
+    assert.deepEqual(camera.points,original);
+  }
   assert.ok(nodes.undo.disabled);
 });
 

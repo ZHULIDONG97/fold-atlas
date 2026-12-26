@@ -77,17 +77,167 @@ const FoldSolver = (() => {
     return {...model, sparse: true, masterRows: rows, masterVertex: Int32Array.from(masters), free: r, initialBeta, dense: model};
   }
 
+  // The shipped basis already eliminates the initial support. Restore
+  // three non-collinear masters for that panel and their three lengths.
+  // Affine functions of the rest vertices satisfy every panel equation.
+  // Subtract the existing masters' response to retain an identity row at
+  // each old master. This works for folded references and concave panels.
+  function releaseInitialFace(root) {
+    const face=root.faces[root.fixedFace-1], rest=root.vertices;
+    const a=face[0], relative=id=>difference(rest[id-1],rest[a-1]);
+    const widest=score=>face.reduce((i,j)=>score(i)>=score(j)?i:j);
+    const b=widest(id=>norm(relative(id))), u=relative(b), uu=dot(u,u);
+    const transverse=id=>{
+      const v=relative(id), t=dot(v,u)/uu;
+      return v.map((x,k)=>x-t*u[k]);
+    };
+    const c=widest(id=>norm(transverse(id))), v=transverse(c), vv=dot(v,v);
+    if (!(uu>0 && vv>0)) throw Error("初始面板退化。");
+    const offset=dot(relative(c),u)/uu;
+    const weights=rest.map((_,i)=>{
+      const p=relative(i+1), z=dot(p,v)/vv, y=dot(p,u)/uu-offset*z;
+      return [1-y-z,y,z];
+    });
+    const triangle=[a,b,c];
+    triangle.forEach((id,i)=>{weights[id-1]=triangle.map((_,j)=>+(j===i));});
+    const rows=masterRows(root), free=root.free+3;
+    const masterVertex=Int32Array.from([...root.masterVertex,a-1,b-1,c-1]);
+    const basis=rows.map((row,i)=>{
+      const extra=weights[i].slice();
+      row.index.forEach((m,t)=>{
+        const w=weights[root.masterVertex[m]];
+        for (let k=0;k<3;k++) extra[k]-=row.coef[t]*w[k];
+      });
+      const index=[...row.index],coef=[...row.coef];
+      for (let k=0;k<3;k++) if (Math.abs(extra[k])>1e-12) {
+        index.push(root.free+k);coef.push(extra[k]);
+      }
+      return {index:Int32Array.from(index),coef:Float64Array.from(coef)};
+    });
+    const pairs=[...(root.pairs || root.edges)];
+    for (const [i,j] of [[a,b],[b,c],[c,a]]) {
+      if (!pairs.some(([p,q])=>(i===p && j===q) || (i===q && j===p))) pairs.push([i,j]);
+    }
+    return {...root,fixedFace:null,fixedNodes:[],masterVertex,masterRows:basis,free,pairs,
+      dof:null,factorPattern:null};
+  }
+
+  // A model supplied with one pinned vertex is missing one scalar
+  // master. Restore translations while retaining all old master rows.
+  function releaseInitialNode(root) {
+    const rows=masterRows(root);
+    const basis=rows.map(({index,coef})=>{
+      const w=1-coef.reduce((sum,x)=>sum+x,0);
+      return Math.abs(w)<=1e-12 ? {index,coef} :
+        {index:Int32Array.of(...index,root.free),coef:Float64Array.of(...coef,w)};
+    });
+    return {...root,fixedNode:null,fixedNodes:[],free:root.free+1,
+      masterVertex:Int32Array.of(...root.masterVertex,root.fixedNode-1),
+      masterRows:basis,dof:null,factorPattern:null};
+  }
+
+  // A face is a convenient group of pins. Keep the group and point
+  // selections separate so removing a group preserves independent pins.
+  function withFixedPanels(source,points,faces,keepInitial=!!source.fixedFace) {
+    const root=source.rootModel || source, panels=new Set(faces);
+    if (root.fixedFace) {
+      if (keepInitial) panels.add(root.fixedFace);
+      else panels.delete(root.fixedFace);
+    }
+    return withSupports(source,points,panels,root.fixedNode?[root.fixedNode]:[]);
+  }
+
+  function withSupports(source,points,faces,nodes) {
+    const root=source.rootModel || source;
+    const fixedPanels=new Set(faces), nodePins=new Set(nodes);
+    let model=root;
+    if (root.fixedFace && !fixedPanels.delete(root.fixedFace)) model=releaseInitialFace(root);
+    if (root.fixedNode && !nodePins.delete(root.fixedNode)) model=releaseInitialNode(root);
+    if (!fixedPanels.size && !nodePins.size) {
+      if (model===root && supportNodes(root).every(id=>
+        points[id-1].every((x,k)=>x===root.vertices[id-1][k]))) return root;
+      return {...model,rootModel:root,origin:points.map(p=>p.slice()),initialBeta:vector(3*model.free)};
+    }
+    // Eliminate each pinned coordinate once, even for shared vertices
+    // and linearly dependent rows. Always start from the shipped basis.
+    const rows=masterRows(model), fixed=new Set(supportNodes(model));
+    for (const id of fixedPanels) {
+      if (!model.faces[id-1]) throw Error("Invalid panel");
+      for (const v of model.faces[id-1]) fixed.add(v);
+    }
+    for (const id of nodePins) {
+      if (!Number.isInteger(id) || !rows[id-1]) throw Error("Invalid node");
+      fixed.add(id);
+    }
+    const pivots=new Map();
+    const add=(target,source,weight)=>{
+      for (const [i,c] of source) target.set(i,(target.get(i) || 0)+weight*c);
+    };
+    for (const v of fixed) {
+      const {index,coef}=rows[v-1], eq=new Map();
+      index.forEach((j,i)=>eq.set(j,coef[i]));
+      for (const [j,expr] of pivots) if (eq.has(j)) {
+        const c=eq.get(j);
+        eq.delete(j);
+        add(eq,expr,c);
+      }
+      let pivot=-1, best=1e-12;
+      for (const [j,c] of eq) if (Math.abs(c)>best) {pivot=j;best=Math.abs(c);}
+      if (pivot<0) continue;
+      const scale=-1/eq.get(pivot);
+      eq.delete(pivot);
+      for (const [j,c] of eq) eq.set(j,c*scale);
+      pivots.set(pivot,eq);
+    }
+    const master=[], transform=[];
+    for (let j=0;j<model.free;j++) if (!pivots.has(j)) {
+      transform[j]=new Map([[master.length,1]]);
+      master.push(model.masterVertex[j]);
+    }
+    for (const [j,expr] of [...pivots].reverse()) {
+      const row=transform[j]=new Map();
+      for (const [i,c] of expr) add(row,transform[i],c);
+    }
+    // A dependent vertex may have zero motion without an explicit pin.
+    // Keep it available for picking and never export it as a user support.
+    const fixedNodes=[...fixed];
+    const basis=rows.map(({index,coef},v)=>{
+      const row=new Map();
+      if (!fixed.has(v+1)) index.forEach((m,t)=>add(row,transform[m],coef[t]));
+      for (const [i,c] of row) if (Math.abs(c)<1e-12) row.delete(i);
+      return {index:Int32Array.from(row.keys()),coef:Float64Array.from(row.values())};
+    });
+    // The origin is the selected pose. Material rest lengths always come
+    // from model.vertices, even after adding and releasing several pins.
+    return {...model,rootModel:root,fixedPanels,nodePins,fixedNodes,origin:points.map(p=>p.slice()),
+      free:master.length,masterVertex:Int32Array.from(master),masterRows:basis,
+      dof:null,factorPattern:null,initialBeta:vector(3*master.length)};
+  }
+
+  function displacements(model,points) {
+    const origin=model.origin || model.vertices, beta=vector(3*model.free);
+    model.masterVertex.forEach((v,j)=>{
+      for (let k=0;k<3;k++) beta[3*j+k]=points[v][k]-origin[v][k];
+    });
+    return beta;
+  }
+
   function sparseConstraints(model) {
     const basis = masterRows(model), list = model.pairs || model.edges, count = list.length;
     const start = new Int32Array(count+1), index = [], coef = [], p = vector(3*count);
-    const incident = vector(basis.length);
+    const incident = vector(basis.length), origin=model.origin ? vector(3*count) : null;
     list.forEach(([i, j], e) => {
       const merged = new Map();
       const add = (row, sign) => row.index.forEach((m, t) => merged.set(m, (merged.get(m) || 0) + sign*row.coef[t]));
       add(basis[i-1], 1); add(basis[j-1], -1);
+      // Changing the support subtracts two numerically reconstructed
+      // master rows. Identical velocities can leave a roundoff-only
+      // difference. Never turn that zero equation into a unit constraint.
+      if (model.rootModel && [...merged.values()].every(c=>Math.abs(c)<=1e-12)) merged.clear();
       for (const [m, c] of merged) if (Math.abs(c) > 1e-14) {index.push(m); coef.push(c);}
       start[e+1] = index.length;
       for (let k = 0; k < 3; k++) p[3*e+k] = model.vertices[i-1][k] - model.vertices[j-1][k];
+      if (origin) for (let k=0;k<3;k++) origin[3*e+k]=model.origin[i-1][k]-model.origin[j-1][k];
       const length2 = p[3*e]**2 + p[3*e+1]**2 + p[3*e+2]**2;
       incident[i-1] += length2;
       incident[j-1] += length2;
@@ -101,7 +251,7 @@ const FoldSolver = (() => {
     const exact = model.exactHessian ?? n <= 60;
     const modal = !!model.dense && exact;
     const restLengths = Float64Array.from(model.edges, ([a,b]) => edgeLength(model.vertices[a-1],model.vertices[b-1]));
-    const rows = {sparse: true, restLengths, count, u, p, n, scale, factor: model.factorPattern, exact, vertexScale: 1e-4,
+    const rows = {sparse: true, model, restLengths, count, u, p, origin, n, scale, factor: model.factorPattern, exact, vertexScale: 1e-4,
       muFloor: model.muFloor ?? (model.dof || !exact ? 0 : 0.05),
       modal, residualLimit: modal ? 1e-8*Math.sqrt(count)*scale : null};
     if (rows.factor.disconnected) rows.parts = dragParts(model, rows);
@@ -227,13 +377,15 @@ const FoldSolver = (() => {
   // are disjoint, so the same factor can still skip every unpicked flap.
   function joinSystems(system,other) {
     return {...system, indices:system.indices.concat(other.indices),
+      components:[...(system.components || [system]),other],
       columns:system.columns.concat(other.columns),
       count:system.count+other.count, scale:Math.max(system.scale,other.scale),
       vertexScale:Math.max(system.vertexScale,other.vertexScale)};
   }
 
-  function dragInput(model,rows,node,secondNode) {
+  function dragInput(model,rows,node,secondNode,research=false) {
     const input=pointInput(model,rows,node);
+    input.research=research;
     if (!secondNode || !input.direction) return input;
     const second=pointInput(model,rows,secondNode);
     if (node===secondNode || !second.direction) return {...input,direction:null};
@@ -544,7 +696,7 @@ const FoldSolver = (() => {
     const joined=joinSystems(system,other), driver=input.driver || system;
     const members=input.other ? (input.members || [driver,input.other]).concat(other)
       : input.drivers ? input.drivers.concat(other) : null;
-    return input.pair = {system:joined,driver,drivers:input.drivers,other,members,parts,clearance:.1*epsilon,
+    return input.pair = {system:joined,driver,drivers:input.drivers,other,members,parts,research:input.research,locks:input.locks,clearance:.1*epsilon,
       picked:input.picked,second:input.second,motionWeight:input.motionWeight,basis:input.basis,rows:input.rows};
   }
 
@@ -848,7 +1000,7 @@ const FoldSolver = (() => {
     return guarded;
   }
 
-  function* correctDrag(input, beta, delta, scale, accept, valid, axes = null, retry = false) {
+  function* correctDrag(input, beta, delta, scale, accept, valid, axes = null, retry = false, budget) {
     const {system, direction, second} = input;
     input.anchor=axes && !retry ? setupDirection(input,beta,second ? delta.slice(0,3) : delta,scale) : null;
     if (second) second.anchor=axes && !retry ? setupDirection(second,beta,delta.slice(3),scale) : null;
@@ -871,27 +1023,31 @@ const FoldSolver = (() => {
         }
       }
     }
-    return yield* correctDragSeed(input, seed, accept, valid, !!axes);
+    return yield* correctDragSeed(input, seed, accept, valid, !!axes, null, budget);
   }
 
   // A shortened affine step is another seed and still needs the same
   // correction, tolerances and active partition as the original prediction.
   function correctDragSeed(input, seed, accept, valid, projected, protect = null, budget) {
     const {system} = input;
-    // On a protected step, stop as soon as the stricter edge test passes.
-    // Further unconstrained residual reduction can undo a near-flat fold.
+    if (input.research && input.locks?.length && (!input.parts ||
+        input.locks.some(c=>c.hinge.vertices.some(v=>input.parts[v-1] && included(input,input.parts[v-1])))))
+      return correctLockedDrag(input,seed,protect,budget);
+    // Ordinary protected steps may finish at the early edge test. A research
+    // drag always has to close the geometry, even on shortened contact steps.
     const lambda = system.modal ? 1e-6 : 1e-8;
     const gnDrag = projected && !system.exact ? input : null;
     if (gnDrag && (input.anchor || input.second?.anchor)) protect=protectDirection(input,seed,protect);
-    return correctSteps(seed, system, lambda, false, system.modal && !protect ? null : accept, valid, gnDrag, protect, budget);
+    const early = system.modal && !protect ? null : accept;
+    return correctSteps(seed, system, lambda, false, early, valid, gnDrag, protect, budget, input.research);
   }
 
   function coordinates(model, beta, output) {
     if (model.sparse) {
-      const basis = masterRows(model);
+      const basis = masterRows(model), origin=model.origin || model.vertices;
       const points = output ?? model.vertices.map(() => [0, 0, 0]);
       for (let i = 0; i < points.length; i++) {
-        const {index, coef} = basis[i], v = model.vertices[i], point = points[i];
+        const {index, coef} = basis[i], v = origin[i], point = points[i];
         let x = v[0], y = v[1], z = v[2];
         for (let t = 0; t < index.length; t++) {
           const k = 3*index[t], c = coef[t];
@@ -923,6 +1079,653 @@ const FoldSolver = (() => {
       if (sum>limit*limit) return Infinity;
     }
     return Math.sqrt(sum);
+  }
+
+  // A rigid sheet with an edge-connected planar development has one
+  // independent normal velocity per free affine vector. In-plane motion
+  // propagates rigidly across each shared edge. A single pin also leaves
+  // one in-plane spin, before removing the three global rotations.
+  function panelMeasurements(model) {
+    const faces = model.faces || [], rest = model.vertices, links = faces.map(()=>[]);
+    const normals = vector(3*faces.length), edges = new Map(), hinges = [];
+    let manifold = true;
+    for (let i = 0; i < faces.length; i++) {
+      const face = faces[i];
+      for (let k = 0; k < face.length; k++) {
+        const a = face[k]-1, b = face[(k+1)%face.length]-1;
+        const key = Math.min(a,b)*rest.length + Math.max(a,b), other = edges.get(key);
+        if (!other) edges.set(key,{i,a,b});
+        else {
+          if (other.paired || other.a !== b) manifold = false;
+          other.paired = true;
+          links[i].push([other.i,a,b]);
+          links[other.i].push([i,a,b]);
+          hinges.push(3*i,3*other.i);
+        }
+      }
+    }
+
+    // Sum a fan about a face vertex. This handles outlines with collinear
+    // corners and avoids subtracting large world coordinates after a cross.
+    function updateNormals(points) {
+      for (let i = 0; i < faces.length; i++) {
+        const face = faces[i], p = points[face[0]-1];
+        let x = 0, y = 0, z = 0;
+        for (let k = 2; k < face.length; k++) {
+          const a = points[face[k-1]-1], b = points[face[k]-1];
+          const u = a[0]-p[0], v = a[1]-p[1], w = a[2]-p[2];
+          const r = b[0]-p[0], s = b[1]-p[1], t = b[2]-p[2];
+          x += v*t-w*s; y += w*r-u*t; z += u*s-v*r;
+        }
+        const length = Math.sqrt(x*x+y*y+z*z);
+        if (!(length > 0) || !Number.isFinite(length)) return false;
+        normals[3*i] = x/length; normals[3*i+1] = y/length; normals[3*i+2] = z/length;
+      }
+      return true;
+    }
+
+    // A folded reference is common. Develop its faces once, checking loop
+    // closure instead of assuming every spatial mesh can be made planar.
+    function develop(align=false) {
+      if (!faces.length || !manifold || !updateNormals(rest)) return null;
+      const root = (model.fixedFace ?? 1)-1, face = faces[root];
+      if (!face || (model.fixedFace == null && !model.fixedNode)) return null;
+      const u = face[0]-1, v = face[1]-1, plane = [];
+      plane[u] = [0,0]; plane[v] = [edgeLength(rest[u],rest[v]),0];
+      const queue = [[root,u,v]], seen = new Set([root]);
+      for (const [i,a,b] of queue) {
+        const L = edgeLength(rest[a],rest[b]);
+        if (!(L > 0)) return null;
+        const ex = difference(rest[b],rest[a]).map(x=>x/L);
+        const ey = ex.map((_,k) => normals[3*i+(k+1)%3]*ex[(k+2)%3]-normals[3*i+(k+2)%3]*ex[(k+1)%3]);
+        const dx = plane[b][0]-plane[a][0], dy = plane[b][1]-plane[a][1];
+        const d = Math.hypot(dx,dy);
+        for (const id of faces[i]) {
+          const w = difference(rest[id-1],rest[a]), s = dot(w,ex)/d, t = dot(w,ey)/d;
+          const x = plane[a][0]+dx*s-dy*t, y = plane[a][1]+dy*s+dx*t;
+          const old = plane[id-1];
+          if (!Number.isFinite(x+y) || (old && Math.hypot(x-old[0],y-old[1]) > 1e-8*L)) return null;
+          if (!old) plane[id-1] = [x,y];
+        }
+        for (const edge of links[i]) if (!seen.has(edge[0])) {
+          queue.push(edge);
+          seen.add(edge[0]);
+        }
+      }
+      if (seen.size !== faces.length || rest.some((_,i)=>!plane[i])) return null;
+      if (!align) return plane.map(([x,y])=>[x,y,0]);
+
+      // Use the original support frame, not a panel pinned by the user in a
+      // subsequent pose. An oblique base must keep its position and attitude.
+      const L=edgeLength(rest[u],rest[v]), ex=difference(rest[v],rest[u]).map(t=>t/L);
+      const ey=ex.map((_,k)=>normals[3*root+(k+1)%3]*ex[(k+2)%3]-normals[3*root+(k+2)%3]*ex[(k+1)%3]);
+      const anchor=model.fixedNode!=null?model.fixedNode-1:u, [x0,y0]=plane[anchor];
+      return plane.map(([x,y])=>rest[anchor].map((p,k)=>p+(x-x0)*ex[k]+(y-y0)*ey[k]));
+    }
+
+    // Acute angle between the two planes. Both unfolding and folding
+    // back onto another panel tend to zero, regardless of normal sign.
+    function angles(points) {
+      if (!hinges.length || !updateNormals(points)) return null;
+      let sum = 0, max = 0;
+      for (let k = 0; k < hinges.length; k += 2) {
+        const i = hinges[k], j = hinges[k+1];
+        const x = normals[i], y = normals[i+1], z = normals[i+2];
+        const u = normals[j], v = normals[j+1], w = normals[j+2];
+        const sin = Math.sqrt((y*w-z*v)**2+(z*u-x*w)**2+(x*v-y*u)**2);
+        const angle = Math.atan2(sin,Math.abs(x*u+y*v+z*w))*180/Math.PI;
+        sum += angle*angle;
+        max = Math.max(max,angle);
+      }
+      return {rms:Math.sqrt(2*sum/hinges.length),max};
+    }
+    return {develop,angles};
+  }
+
+  // Construct a new initial condition, never an in-place projection of
+  // the current vertices. A zero displacement is not flat for every sheet.
+  function flatInitialBeta(source) {
+    const model=toMasters(source.rootModel || source);
+    const target=panelMeasurements(model).develop(true);
+    if (!target) return null;
+    const rows=constraints(model,null), scale=Math.sqrt(rows.scale);
+    const beta=displacements(model,target);
+    // Keep an already flat rest model exact, including its zero singular values.
+    if (beta.every(v=>Math.abs(v)<=1e-12*scale)) beta.fill(0);
+    const points=coordinates(model,beta);
+    if (!resolvedLengths(rows,beta,points) || !(edgeError(model,points,rows.restLengths)<=1e-4) ||
+        points.some((p,i)=>norm(difference(p,target[i]))>1e-9*scale)) return null;
+    return beta;
+  }
+
+  const rankCutoff = 1e-5, relativeTarget = 1e-12, relativePeak = rankCutoff*rankCutoff/2;
+
+  // Check the actual distance constraints of each moving component separately.
+  // Inactive rows and other disconnected parts must not dilute the RMS.
+  // At 1e-12, differencing two reconstructed vertices can round differently
+  // from reconstructing their difference. Test exactly what the meter sees.
+  function resolvedLengths(rows,beta,points=coordinates(rows.model,beta)) {
+    if (rows.components) return rows.components.every(part=>resolvedLengths(part,beta,points));
+    const {p,u,count,indices,model}=rows, pairs=model.pairs || model.edges;
+    let sum=0, active=0;
+    for (let k=0;k<count;k++) {
+      const e=indices ? indices[k] : k, begin=u.start[e], end=u.start[e+1];
+      if(begin===end) continue;
+      const i=3*e, rest=p[i]*p[i]+p[i+1]*p[i+1]+p[i+2]*p[i+2];
+      const [a,b]=pairs[e], v=points[a-1], w=points[b-1];
+      const x=v[0]-w[0], y=v[1]-w[1], z=v[2]-w[2];
+      const strain=Math.sqrt((x*x+y*y+z*z)/rest)-1;
+      if(!(Math.abs(strain)<=relativePeak)) return false;
+      active++; sum+=strain*strain;
+    }
+    return !active || Math.sqrt(sum/active)<=relativeTarget;
+  }
+
+  // Keep the angle controls separate from the structural rows used by the
+  // mobility meter. Include only parts coupled to the driver through a lock.
+  function angleGroup(rows,system,controls) {
+    if (!rows.parts) return {system:rows, controls};
+    const parts=hinge=>hinge.vertices.map(v=>rows.parts[v-1]).filter(Boolean);
+    // Every full (three-row) drive participates, even on disconnected
+    // flaps. Projected locks only join components reached by those drives.
+    const active=new Set(system ? system.components || [system] :
+      controls.filter(c=>!c.normal).flatMap(c=>parts(c.hinge)));
+    let before;
+    do {
+      before=active.size;
+      for (const {hinge} of controls) {
+        const joined=parts(hinge);
+        if (joined.some(p=>active.has(p))) joined.forEach(p=>active.add(p));
+      }
+    } while (before!==active.size);
+    if (!active.size) throw Error("折痕两侧已固定。");
+    return {system:[...active].reduce(joinSystems),
+      controls:controls.filter(({hinge})=>parts(hinge).some(p=>active.has(p)))};
+  }
+
+  // A previous step may have driven more independent flaps than the
+  // current selection. Never extrapolate a component we will not solve.
+  function angleSeed(rows,controls,beta,previous,t) {
+    if (!rows.parts) return beta.map((x,i)=>x+t*(x-previous[i]));
+    const {system}=angleGroup(rows,null,controls), seed=beta.slice();
+    for (const j of system.columns) {
+      const k=3*rows.factor.order[j];
+      for (let i=k;i<k+3;i++) seed[i]+=t*(beta[i]-previous[i]);
+    }
+    return seed;
+  }
+
+  const angularTolerance=1e-11;
+  function anglesResolved(beta,controls) {
+    return controls.every(({hinge,angle})=>norm(hinge.evaluate(beta,angle,false).g)<=angularTolerance);
+  }
+
+  function* correctLockedDrag(input,seed,protect,budget) {
+    const result=yield* correctAngles(seed,input.rows,input.locks,input.system,protect,budget);
+    // Only the budgeted slide path knows how to retry a partial correction.
+    if (result.limited && budget===undefined) throw Error(result.reason);
+    return result;
+  }
+
+  // Add three rows per driven crease and one per lock to the rigid lengths.
+  // For A = J_length' J_length + mu G and D = J_drive, solve the small system
+  // (I + D A^-1 D') z = -(g + D d0). This preserves the sparse length
+  // factorization even when two faces have no common free master vertices.
+  function* correctAngles(start,rows,controls,active=null,protect=null,budget=96,recover=false) {
+    if (!controls.length || controls.some(c=>!Number.isFinite(c.angle) || Math.abs(c.angle)>180))
+      throw Error("转角应在 −180° 至 180° 之间。");
+    const group=angleGroup(rows,active,controls), system={...group.system,exact:false};
+    const {n,vertexScale}=system;
+    const unit2=controls[0].hinge.length**2;
+    // Reuse the exact coordinates that passed the research tolerances.
+    function verified(beta,worst,iterations) {
+      if (!(worst<=angularTolerance)) return null;
+      const points=coordinates(system.model,beta);
+      return resolvedLengths(system,beta,points) ?
+        {beta,points,iterations,reason:"Rodrigues",angleError:worst} : null;
+    }
+    // On a difficult turn, minimize relative squared-length errors. This
+    // gives short and long edges the same weight in the research RMS.
+    // Keep the sparsity pattern and the original material lengths intact.
+    if (recover) {
+      let worst=0;
+      for (const {hinge,angle} of controls) worst=Math.max(worst,norm(hinge.evaluate(start,angle,false).g));
+      const initial=verified(start,worst,1);
+      if (initial) return initial;
+      const {p}=system, weights=system.relativeWeights=vector(p.length/3);
+      for (let e=0;e<weights.length;e++) {
+        const i=3*e, length2=p[i]**2+p[i+1]**2+p[i+2]**2;
+        weights[e]=length2>0 ? (unit2/length2)**2 : 1;
+      }
+    }
+    function evaluatePose(beta,derivatives) {
+      const state=sparse.evaluate(system,beta,beta,0,derivatives);
+      const values=[],jac=[];
+      let worst=0;
+      for (const {hinge,angle,normal} of group.controls) {
+        const {g,J,values:residual}=hinge.evaluate(beta,angle,derivatives,normal);
+        // Match the dimensions of the squared-distance rows.
+        const weight=hinge.length**2;
+        worst=Math.max(worst,norm(g));
+        for (let k=0;k<residual.length;k++) {
+          values.push(weight*residual[k]);
+          if (derivatives) {
+            for (let i=0;i<n;i++) J[k][i]*=weight;
+            jac.push(J[k]);
+          }
+        }
+      }
+      return {...state,values,jac,worst,cost:state.f+.5*dot(values,values)};
+    }
+    let beta=start, mu=1e-7*vertexScale, iterations=0;
+    const floor=Number.EPSILON*vertexScale;
+    let polish=recover, best=Infinity, anchor=start, away=0;
+    for (let iter=0;iter<=budget;iter++) {
+      iterations=iter+1;
+      const {cost,worst,gradient,hessian,values,jac}=evaluatePose(beta,true);
+      // Recovery seeds and accepted trials have already been checked.
+      if (!iter && !recover) {
+        const initial=verified(beta,worst,1);
+        if (initial) return initial;
+      }
+      if (iter===budget || !Number.isFinite(cost)) break;
+      // Near a singular pose, a step in a weak direction can leave a
+      // quadratic length error larger than the current residual. Allow a
+      // few private corrections before demanding a net decrease. No such
+      // intermediate step passes to the view or the contact guard.
+      if (polish) {
+        if (cost<best) {best=cost;anchor=beta;away=0;}
+        if (iter) mu=floor;
+      }
+      const m=jac.length;
+      let accepted=false;
+      for (let retry=0;retry<12;retry++,mu*=8) {
+        const l=sparse.cholesky(hessian,mu,n,system);
+        if (!l) continue;
+        let d=sparse.solve(l,gradient,system);
+        const Y=jac.map(row=>sparse.solveInPlace(l,row.slice(),system));
+        const gram=vector(m*m), rhs=vector(m);
+        for (let j=0;j<m;j++) {
+          rhs[j]=values[j]+dot(jac[j],d);
+          for (let k=0;k<=j;k++) gram[j*m+k]=dot(jac[j],Y[k]);
+        }
+        const lower=cholesky(gram,1,m);
+        if (!lower) continue;
+        const z=newtonStep(lower,rhs);
+        for (let j=0;j<m;j++) for (let i=0;i<n;i++) d[i]+=z[j]*Y[j][i];
+        if (protect) ({d}=protect(l,system,beta,d,iter+1,retry));
+        const trial=vector(n);
+        for (let i=0;i<n;i++) trial[i]=beta[i]+d[i];
+        const next=evaluatePose(trial,false);
+        const explore=polish && away<6 && next.cost<1e-4*unit2**2 &&
+          dot(d,d)<.0016*unit2;
+        if (next.cost<(polish && away>=6?best:cost) || explore) {
+          if (polish) away++;
+          beta=trial;
+          const result=verified(beta,next.worst,iter+2);
+          if (result) return result;
+          mu=Math.max(floor,mu*(next.cost < .4*cost ? .2 : .8));
+          accepted=true;
+          break;
+        }
+        if (!retry || retry%3===0) yield iter;
+      }
+      if (!accepted && polish && away) {
+        beta=anchor;away=0;polish=false;mu=1e-7*vertexScale;
+      } else if (!accepted) break;
+      yield iter+1;
+    }
+    return {beta:start,limited:true,rejected:true,iterations,reason:"角度校正未收敛"};
+  }
+
+  // First-order internal mobility, excluding grips and unilateral contacts.
+  // Share only the sparsity pattern and constant metric with the live solver.
+  function mobilityMeter(model, rows, {live=false,fixedCreases=[]}={}) {
+    // The viewer only needs the current Jacobian. Keep the development,
+    // angle statistics and copy report for offline diagnostics.
+    const pairs = model.pairs || model.edges, panels = live ? null : panelMeasurements(model);
+    const {n,u}=rows;
+    // A fixed angle can couple separate length components. Build a private
+    // sparsity pattern for the counter, leaving the Newton systems untouched.
+    const links=fixedCreases.map(({hinge,angle})=>({hinge,angle,
+      index:[...new Set(hinge.vertices.flatMap(i=>Array.from(model.masterRows[i-1].index)))]}))
+      .filter(link=>link.index.length);
+    const factor=links.length ? symbolic(model,u,rows.count,links) : rows.factor;
+    const {size, start, rowIndex, rowStart, rowSlot, rowEnd, slotStart, edgeSlots, metric} = factor;
+    // A free sheet retains translations as well as rotations. Report only
+    // internal mobility, as in the panel-supported and point-supported cases.
+    const {rigid:rigidModes}=rigidFrame(model);
+    const parts = rows.parts ? [...new Set(rows.parts.filter(Boolean))] : [rows];
+    // The thresholds are dimensionless. A normal tilt below the baseline
+    // can account for about base²/2 relative extension near flatness.
+    const base = rankCutoff, resolved = relativePeak, target = relativeTarget;
+    const invalidPeak = 1e-2;
+    // Length blocks are internally symmetric. For angle rows the lower
+    // off-diagonal blocks need all nine entries, including cross terms.
+    const gram = vector((links.length?15:6)*size), blocks = vector(9*size), pivots = vector(3*size), column = vector(3*n);
+    const rest2 = vector(rows.count), dual = vector(rows.count);
+
+    // For vertex motion B*d normalize each row in the dual of G = BᵀB.
+    // This is equivalent to using an orthonormal basis in vertex space,
+    // independent of which vertices are masters. Identity bases need no solve.
+    const local = metric && {...factor, lower:null}, tmp = vector(model.free);
+    for (let e = 0; e < rows.count; e++) {
+      const k = 3*e;
+      rest2[e] = rows.p[k]**2 + rows.p[k+1]**2 + rows.p[k+2]**2;
+      if (u.start[e] === u.start[e+1]) continue;
+      if (metric) {
+        tmp.fill(0);
+        for (let t = u.start[e]; t < u.start[e+1]; t++) tmp[u.index[t]] = u.coef[t];
+        dual[e] = forwardMetric(local,tmp,1) ? dot(tmp,tmp) : NaN;
+      } else {
+        for (let t = u.start[e]; t < u.start[e+1]; t++) dual[e] += u.coef[t]**2;
+      }
+    }
+
+    function assemble(points, part) {
+      const {indices, columns} = part;
+      if (!columns) gram.fill(0);
+      else if (!links.length) for (const j of columns) gram.fill(0,6*start[j],6*start[j+1]);
+      let sum = 0, peak = 0, active = 0;
+      for (let k = 0; k < part.count; k++) {
+        const e = indices ? indices[k] : k, first = u.start[e], last = u.start[e+1];
+        if (first === last) continue; // No relative motion, hence no rank or error contribution.
+        const [a,b] = pairs[e], p = points[a-1], q = points[b-1];
+        const x = p[0]-q[0], y = p[1]-q[1], z = p[2]-q[2], d2 = x*x+y*y+z*z;
+        if (!(d2 > 0 && rest2[e] > 0 && dual[e] > 0) || !Number.isFinite(d2+rest2[e]+dual[e])) return null;
+        const strain = Math.sqrt(d2/rest2[e])-1;
+        sum += strain*strain; peak = Math.max(peak,Math.abs(strain)); active++;
+        let slot = slotStart[e];
+        for (let i = first; i < last; i++) for (let j = first; j <= i; j++) {
+          const h = edgeSlots[slot++], w = u.coef[i]*u.coef[j]/(d2*dual[e]);
+          gram[h] += w*x*x;   gram[h+1] += w*x*y; gram[h+2] += w*x*z;
+          gram[h+3] += w*y*y; gram[h+4] += w*y*z; gram[h+5] += w*z*z;
+        }
+      }
+      return {active, peak, rms:active ? Math.sqrt(sum/active) : 0};
+    }
+
+    // Normalize every scalar angle equation in the same vertex metric as
+    // the length rows. Rank, not the number of selected creases, decides
+    // the change in mobility. An already pinned row contributes nothing.
+    function addAngles(points,data) {
+      if (!links.length) return true;
+      const beta=displacements(model,points);
+      for (const {hinge,angle,index,slots} of links) {
+        const row=hinge.angleRow(beta,angle);
+        const transformed=metric ? row.slice() : row;
+        if (metric && !forwardMetric(local,transformed,3)) return false;
+        const length=norm(transformed);
+        if (!Number.isFinite(length)) return false;
+        if (length*hinge.length<=1e-12) continue;
+        data.active++;
+        let slot=0;
+        for (let i=0;i<index.length;i++) for (let j=0;j<=i;j++) {
+          const pos=6*size+9*slots[slot++], a=3*index[i], b=3*index[j];
+          for (let s=0;s<3;s++) for (let t=0;t<3;t++)
+            gram[pos+3*s+t]+=(row[a+s]/length)*(row[b+t]/length);
+        }
+      }
+      return true;
+    }
+
+    // Negative pivots of JᵀJ − cutoff² G count small singular values in
+    // the vertex metric, including implicit zeros for a wide Jacobian.
+    function inertia(part, cutoff, matrix) {
+      const shift = cutoff*cutoff, {columns} = part;
+      const count = columns ? columns.length : factor.order.length;
+      let nullity = 0;
+      for (let i = 0; i < count; i++) {
+        const j = columns ? columns[i] : i;
+        const lo = start[j], hi = start[j+1];
+        for (let t = lo; t < hi; t++) {
+          const k = 9*rowIndex[t], h = 6*t, w = shift*(metric ? metric[t] : +(t===lo));
+          column[k] = matrix[h]-w;
+          column[k+1] = column[k+3] = matrix[h+1];
+          column[k+2] = column[k+6] = matrix[h+2];
+          column[k+4] = matrix[h+3]-w;
+          column[k+5] = column[k+7] = matrix[h+4];
+          column[k+8] = matrix[h+5]-w;
+          if (links.length) {
+            const angle=6*size+9*t;
+            for (let a=0;a<9;a++) column[k+a]+=matrix[angle+a];
+          }
+        }
+        // Left-looking block LDLᵀ. Apply a previous column's three signed
+        // pivots together, visiting each occupied block just once.
+        for (let r = rowStart[j]; r < rowStart[j+1]; r++) {
+          const first = rowSlot[r], q = 9*first;
+          const a = pivots[3*first], b = pivots[3*first+1], c = pivots[3*first+2];
+          const x0 = a*blocks[q],   x1 = b*blocks[q+1], x2 = c*blocks[q+2];
+          const y0 = a*blocks[q+3], y1 = b*blocks[q+4], y2 = c*blocks[q+5];
+          const z0 = a*blocks[q+6], z1 = b*blocks[q+7], z2 = c*blocks[q+8];
+          for (let t = first; t < rowEnd[r]; t++) {
+            const k = 9*rowIndex[t], h = 9*t;
+            for (let axis = 0; axis < 9; axis += 3) {
+              const x = blocks[h+axis], y = blocks[h+axis+1], z = blocks[h+axis+2];
+              column[k+axis]   -= x*x0+y*x1+z*x2;
+              column[k+axis+1] -= x*y0+y*y1+z*y2;
+              column[k+axis+2] -= x*z0+y*z1+z*z2;
+            }
+          }
+        }
+        const k = 9*j, d0 = column[k];
+        const x = column[k+3]/d0, y = column[k+6]/d0;
+        const d1 = column[k+4]-column[k+3]*x, z = (column[k+7]-column[k+6]*x)/d1;
+        const d2 = column[k+8]-column[k+6]*y-d1*z*z;
+        if (!Number.isFinite(d0+d1+d2) || Math.min(Math.abs(d0),Math.abs(d1),Math.abs(d2)) < Number.EPSILON) return null;
+        nullity += (d0 < 0) + (d1 < 0) + (d2 < 0);
+        for (let t = lo+1; t < hi; t++) {
+          pivots[3*t] = d0; pivots[3*t+1] = d1; pivots[3*t+2] = d2;
+          for (let axis = 0; axis < 9; axis += 3) {
+            const h = 9*t+axis, u = 9*rowIndex[t]+axis;
+            const a = column[u], b = column[u+1]-x*a;
+            blocks[h] = a/d0;
+            blocks[h+1] = b/d1;
+            blocks[h+2] = (column[u+2]-y*a-z*b)/d2;
+          }
+        }
+      }
+      return nullity;
+    }
+
+    function count(part, data, cutoff, matrix = gram) {
+      const minimum = 3*(part.columns?.length ?? model.free)-data.active;
+      const value = inertia(part,cutoff,matrix);
+      if (value != null && value >= minimum) return value;
+      // A leading minor can vanish even away from a singular value.
+      // On breakdown require agreement on both sides of the threshold.
+      const a = inertia(part,cutoff*.999,matrix), b = inertia(part,cutoff*1.001,matrix);
+      return a != null && a === b && a >= minimum ? a : null;
+    }
+
+    // Scale every squared-distance residual by 1/(2 L²) and displacements
+    // by the component's RMS rest length. No shared mutable factor buffers.
+    let scratch;
+    const systems = new Map();
+    function* checkPose(start, part, data, budget, exactAfter) {
+      const factor=rows.factor;
+      let system = systems.get(part);
+      if (!system) {
+        scratch ??= {p:rows.p.slice(), origin:rows.origin?.slice(), u:{...u,coef:u.coef.slice()},
+          factor:{...factor,hessian:null,numeric:null,work:null,version:0}};
+        let sum = 0;
+        for (let k = 0; k < part.count; k++) {
+          const e = part.indices ? part.indices[k] : k;
+          if (u.start[e] !== u.start[e+1]) sum += rest2[e];
+        }
+        const unit = Math.sqrt(sum/data.active);
+        for (let k = 0; k < part.count; k++) {
+          const e = part.indices ? part.indices[k] : k;
+          if (u.start[e] === u.start[e+1]) continue;
+          const w = 1/Math.sqrt(2*rest2[e]);
+          for (let j = 0; j < 3; j++) {
+            scratch.p[3*e+j] *= w;
+            if (scratch.origin) scratch.origin[3*e+j] *= w;
+          }
+          for (let j = u.start[e]; j < u.start[e+1]; j++) scratch.u.coef[j] *= w*unit;
+        }
+        system = {...part,...scratch,unit,exact:false};
+        systems.set(part,system);
+      }
+      const beta = start.map(x=>x/system.unit);
+      let damping = 0;
+      for (let step = 0; ; step++) {
+        system.exact = step >= exactAfter;
+        const {residual,gradient,hessian} = sparse.evaluate(system,beta,beta);
+        const rms = residual/Math.sqrt(data.active);
+        if (rms <= target && resolvedLengths(part,beta.map(x=>x*system.unit))) break;
+        if (step === budget || !Number.isFinite(rms)) return null;
+        damping = Math.max(damping,.01*target,.05*rms);
+        let accepted = false;
+        for (let retry = 0; retry < 6; retry++) {
+          const l = sparse.cholesky(hessian,damping,n,system);
+          if (l) {
+            const delta = sparse.solve(l,gradient,system);
+            const next = beta.map((x,k) => x+delta[k]);
+            if (sparse.evaluate(system,next,next,0,false).residual < residual) {
+              beta.set(next); damping /= 4; accepted = true; break;
+            }
+          }
+          damping *= 8;
+        }
+        if (!accepted) return null;
+        yield;
+      }
+      // Do not round-trip already accurate, disconnected parts through a
+      // different unit. Preserve every inactive master displacement exactly.
+      if (!part.columns) return beta.map(x=>x*system.unit);
+      const next=start.slice();
+      for (const col of part.columns) {
+        const j=3*factor.order[col];
+        for (let k=0;k<3;k++) next[j+k]=beta[j+k]*system.unit;
+      }
+      return next;
+    }
+
+    // One geometry-only Newton solve at entry. Work on private iterates and
+    // verify the reconstructed vertices before publishing any component.
+    // The caller checks the actual contact sweep before replacing the pose.
+    measure.refine = function* (start,points) {
+      let beta=start, pose=points;
+      for (const part of parts) {
+        const data=assemble(pose,part);
+        if (!data || data.peak>invalidPeak) return null;
+        if (data.rms<=target && data.peak<=resolved) continue;
+        let accepted=false;
+        for (const [budget,exactAfter] of [[192,24],[384,0]]) {
+          const trial=yield* checkPose(beta,part,data,budget,exactAfter);
+          if (!trial) continue;
+          const next=coordinates(model,trial), check=assemble(next,part);
+          if (!check || check.rms>target || check.peak>resolved) continue;
+          beta=trial;pose=next;accepted=true;
+          break;
+        }
+        if (!accepted) return null;
+      }
+      return {beta,points:pose};
+    };
+
+    // Coplanarity gives a lower bound. Verify that the in-plane rows
+    // attain the remaining rank on the actual development before using it.
+    function flatLimit() {
+      const plane = panels.develop();
+      if (!plane) return null;
+      const data = assemble(plane,rows), expected = model.free + (rigidModes ? 1 : 0);
+      if (!data || data.peak > 1e-8 || count(rows,data,base) !== expected) return null;
+      return expected-rigidModes;
+    }
+    const flat = live || links.length || model.fixedPanels?.size || model.nodePins?.size ? null : flatLimit();
+    if (!live) measure.flat = flat;
+
+    // Always count on the displayed coordinates with the same cutoff.
+    // Strain is a warning, never a reason to widen the band or move a node.
+    function measure(points) {
+      measure.details = null;
+      if (!live) measure.angles = panels.angles(points);
+      let strict = n ? -rigidModes : 0, rms = 0, peak = 0;
+      const joined={active:0};
+      if (links.length) gram.fill(0);
+      for (const part of parts) {
+        const data = assemble(points,part);
+        if (!data || data.peak > invalidPeak) return null;
+        rms = Math.max(rms,data.rms);
+        peak = Math.max(peak,data.peak);
+        if (links.length) {joined.active+=data.active;continue;}
+        const value = count(part,data,base);
+        if (value == null) return null;
+        strict += value;
+      }
+      if (links.length) {
+        if (!addAngles(points,joined)) return null;
+        const value=count(rows,joined,base);
+        if (value==null) return null;
+        strict+=value;
+      }
+      if (strict < 0) return null;
+      const withinTolerance = rms <= target && peak <= resolved;
+      measure.details = {strict,cutoff:base,rms,peak,withinTolerance};
+      if (!live) Object.assign(measure.details,{flat,angles:measure.angles,
+        sensitive:peak > resolved,canRecheck:!withinTolerance});
+      return strict;
+    }
+
+    // Inspect the SAME Jacobian without computing a full dense SVD. At
+    // each shift the inertia counts singular values below it. Bracket the
+    // last of the r smallest values, all r vanish at exact flatness.
+    measure.spectrum = function* (points) {
+      const data = assemble(points,rows);
+      if (!n || !data || data.peak > invalidPeak || !addAngles(points,data)) return null;
+      // A copy check can run between frames and overwrite the assembly.
+      const matrix = gram.slice(), r = flat, counts = [];
+      let lo = 0, hi = Math.sqrt(data.active)+1, previous = 0;
+      for (const tau of [1e-6,base,1e-4,1e-3]) {
+        const value = count(rows,data,tau,matrix);
+        if (value == null || value-rigidModes < previous) return null;
+        previous = value-rigidModes;
+        counts.push(previous);
+        if (r && previous < r) lo = tau;
+        else hi = Math.min(hi,tau);
+        yield;
+      }
+      if (!r) return {counts};
+      if (!lo) return {counts,index:r,below:hi};
+      while (hi > lo*1.005) {
+        const mid = Math.sqrt(lo*hi), value = count(rows,data,mid,matrix);
+        if (value == null) return {counts};
+        if (value-rigidModes < r) lo = mid;
+        else hi = mid;
+        yield;
+      }
+      return {counts,index:r,sigma:Math.sqrt(lo*hi)};
+    };
+
+    if (live) return measure;
+    // An offline report has no access to the live displacement vector.
+    // Recover it from the master vertices and use the same projection.
+    measure.recheck = function* (points) {
+      if (!n) return {dof:0,rms:0,shift:0};
+      const result=yield* measure.refine(displacements(model,points),points);
+      if (!result) return null;
+      if (links.length) {
+        const dof=measure(result.points);
+        if (dof==null || !measure.details.withinTolerance) return null;
+        const shift=points.reduce((m,p,i)=>Math.max(m,edgeLength(p,result.points[i])),0);
+        return {dof,rms:measure.details.rms,shift};
+      }
+      let dof=-rigidModes, rms=0, shift=0;
+      for (const part of parts) {
+        const data=assemble(result.points,part);
+        if (!data || data.rms>target || data.peak>resolved) return null;
+        const value=count(part,data,base);
+        if (value==null) return null;
+        rms=Math.max(rms,data.rms);
+        dof+=value;
+      }
+      for (let j=0;j<points.length;j++) shift=Math.max(shift,edgeLength(points[j],result.points[j]));
+      return dof<0 ? null : {dof,rms,shift};
+    };
+    return measure;
   }
 
   // If derivatives are requested, accumulate J'J and the exact residual curvature.
@@ -1040,7 +1843,7 @@ const FoldSolver = (() => {
 
   // Keep the symbolic pattern at master resolution. A column stores its
   // diagonal first, then one entry per off-diagonal 3x3 block.
-  function symbolic(model, u, count) {
+  function symbolic(model, u, count, links=[]) {
     const free = model.free, neighbours = Array.from({length: free}, () => new Set());
     function connect(index, first, last) {
       for (let x = first; x < last; x++) for (let y = first; y < x; y++) {
@@ -1054,6 +1857,7 @@ const FoldSolver = (() => {
       slotStart[e+1] = slotStart[e] + width*(width+1)/2;
       connect(u.index, first, last);
     }
+    for (const {index} of links) connect(index,0,index.length);
     // The displacement of a non-master vertex also enters LM damping.
     const extra = model.dof ? [] : masterRows(model).filter(({index}, v) =>
       index.length && (index.length > 1 || model.masterVertex[index[0]] !== v));
@@ -1074,6 +1878,14 @@ const FoldSolver = (() => {
         rowIndex[++p] = i;
         positions.set(i*free+j, p);
         rowStart[i+1]++;
+      }
+    }
+    for (const link of links) {
+      const index=link.index.sort((i,j)=>place[i]-place[j]);
+      link.slots=[];
+      for (let i=0;i<index.length;i++) for (let j=0;j<=i;j++) {
+        const a=place[index[i]], b=place[index[j]];
+        link.slots.push(a===b ? start[a] : positions.get(a*free+b));
       }
     }
     // Transpose the strict lower pattern for left-looking Cholesky.
@@ -1162,7 +1974,7 @@ const FoldSolver = (() => {
     evaluate(rows, beta, start=null, lambda=0, derivatives=true, options=null) {
       const smoothing=options?.smoothing, offsets=options?.offsets, record=options?.record;
       const tangent = start === null, exact = !tangent && rows.exact;
-      const {count, u, p, n, indices} = rows, s = rows.factor, slots = s.edgeSlots;
+      const {count, u, p, n, indices} = rows, base=rows.origin || p, s = rows.factor, slots = s.edgeSlots;
       const gradient = derivatives && !tangent ? vector(n) : null;
       const hessian = derivatives ? (s.hessian ??= vector(6*s.size)).fill(0) : null;
       let squares = 0;
@@ -1170,7 +1982,7 @@ const FoldSolver = (() => {
         const e = indices ? indices[i] : i;
         const first = u.start[e], last = u.start[e+1];
         const a = p[3*e], b = p[3*e+1], c = p[3*e+2];
-        let dx = a, dy = b, dz = c;
+        let dx = base[3*e], dy = base[3*e+1], dz = base[3*e+2];
         for (let x = first; x < last; x++) {
           const k = 3*u.index[x], f = u.coef[x];
           dx += f*beta[k]; dy += f*beta[k+1]; dz += f*beta[k+2];
@@ -1180,10 +1992,11 @@ const FoldSolver = (() => {
         let residual = tangent ? 0 : (dx*dx-a*a) + (dy*dy-b*b) + (dz*dz-c*c);
         if (record) record[i]=residual;
         if (offsets) residual-=offsets[i];
-        squares += residual*residual;
+        const weight=rows.relativeWeights?.[e] ?? 1;
+        squares += weight*residual*residual;
         if (!derivatives) continue;
         if (!tangent) for (let x = first; x < last; x++) {
-          const k = 3*u.index[x], f = u.coef[x];
+          const k = 3*u.index[x], f = u.coef[x]*weight;
           gradient[k]   += 2*dx*f*residual;
           gradient[k+1] += 2*dy*f*residual;
           gradient[k+2] += 2*dz*f*residual;
@@ -1201,12 +2014,15 @@ const FoldSolver = (() => {
         const yy = 4*dy*dy + shift, yz = 4*dy*dz, zz = 4*dz*dz + shift;
         let t = s.slotStart[e];
         for (let x = first; x < last; x++) for (let y = first; y <= x; y++) {
-          const uu = u.coef[x]*u.coef[y], h = slots[t++];
+          const uu = u.coef[x]*u.coef[y]*weight, h = slots[t++];
           hessian[h] += uu*xx;   hessian[h+1] += uu*xy; hessian[h+2] += uu*xz;
           hessian[h+3] += uu*yy; hessian[h+4] += uu*yz; hessian[h+5] += uu*zz;
         }
       }
       if (tangent) return {hessian};
+      // Angle corrections have no distance-to-start penalty. Avoid
+      // walking the displacement metric again for every trial and retry.
+      if (lambda===0) return {f:squares/2,residual:Math.sqrt(squares),gradient,hessian};
       let penalty = 0;
       for (let i = 0; i < n; i++) {
         const delta = beta[i]-start[i];
@@ -1359,25 +2175,57 @@ const FoldSolver = (() => {
 
   const residualTolerance=(count,scale)=>1e-6*Math.sqrt(count)*scale;
 
+  // For squared edge lengths the prediction error of the tangent system
+  // is exactly ||D_e d||². Correct that part with the existing factor.
+  function curvatureStep(rows,beta,d,l) {
+    const {count,u,p,n,indices}=rows, base=rows.origin||p, g=vector(n);
+    for(let k=0;k<count;k++){
+      const e=indices?indices[k]:k,first=u.start[e],end=u.start[e+1];
+      let x=base[3*e],y=base[3*e+1],z=base[3*e+2],a=0,b=0,c=0;
+      for(let t=first;t<end;t++){
+        const i=3*u.index[t],w=u.coef[t];
+        x+=w*beta[i];y+=w*beta[i+1];z+=w*beta[i+2];
+        a+=w*d[i];b+=w*d[i+1];c+=w*d[i+2];
+      }
+      const r=2*(a*a+b*b+c*c);
+      for(let t=first;t<end;t++){
+        const i=3*u.index[t],w=u.coef[t]*r;
+        g[i]+=w*x;g[i+1]+=w*y;g[i+2]+=w*z;
+      }
+    }
+    return sparse.solve(l,g,rows);
+  }
+
   // accept allows an early exit. valid guards normal convergence when the
   // caller also requires an absolute error bound, e.g. on very short edges.
-  function* correctSteps(start, rows, lambda = 1e-6, captureStates = false, accept = null, valid = null, gnDrag = null, protect = null, budget = Infinity) {
+  function* correctSteps(start, rows, lambda = 1e-6, captureStates = false, accept = null, valid = null, gnDrag = null, protect = null, budget = Infinity, research = false) {
+    if (research) accept = null; // Edge length alone cannot certify a research step.
     const {evaluate, cholesky, rowScale} = rows.sparse ? sparse : dense;
     const n = start.length, trace = [], states = [];
     const count = rows.sparse ? rows.count : rows.length;
     const scale = rows.sparse ? rows.scale
       : Math.max(1, ...rows.map(row => Math.max(norm(row.p)*norm(row.q), Math.abs(row.offset))));
     const metric = rows.factor?.metric, modalMetric = rows.modal && !!metric;
-    const residualLimit = rows.residualLimit ?? residualTolerance(count,scale);
-    const reference = protect?.offsets ? {offsets:protect.offsets} : null;
-    const smallResidual = r => r <= residualLimit;
+    // |l²-L²| = L² |strain| |2+strain|. Use a cheap necessary bound
+    // before checking all relative lengths. Never carry previous strain.
+    const residualLimit = research ? (2+relativePeak)*relativeTarget*Math.sqrt(count)*scale
+      : rows.residualLimit ?? residualTolerance(count,scale);
+    const reference = !research && protect?.offsets ? {offsets:protect.offsets} : null;
+    const residualReason = research ? '相对长度残差' : '约束残差';
+    // A Gauss-Newton sheet can be almost singular at the end of refinement.
+    // Reduce its LM damping a little more conservatively on successful steps.
+    const minFactor = research && !rows.exact ? .4 : 1/3;
+    const smallResidual = r => r <= residualLimit && (!research || resolvedLengths(rows,beta));
     const squaredMotion = v => dot(v,v) + (metric ? extraNorm(rows.factor.extra, v) : 0);
     let beta = start.slice(), mu, muMin, muMax;
     for (let iter = 1; iter <= 300; iter++) {
+      // Start with the same drag preference, then let exact lengths dominate.
+      // A fixed regularizer can have a stationary point with nonzero strain.
+      if (research && iter>1) lambda*=.01;
       const {f, residual, gradient, hessian} = evaluate(rows, beta, start, lambda, true, reference);
       // A gradient is a covector. Its modal norm is ||L⁻¹g|| for G = LLᵀ.
-      const g = modalMetric ? gradient.slice() : gradient;
-      if (modalMetric && !forwardMetric(rows.factor, g, 3)) throw Error("顶点位移矩阵分解失败。");
+      const g = modalMetric && !research ? gradient.slice() : gradient;
+      if (modalMetric && !research && !forwardMetric(rows.factor, g, 3)) throw Error("顶点位移矩阵分解失败。");
       const gradientNorm = norm(g);
       if (!Number.isFinite(f) || !Number.isFinite(gradientNorm)) throw Error('计算出现非有限数值，请减小扰动。');
       trace.push(residual);
@@ -1398,8 +2246,8 @@ const FoldSolver = (() => {
       }
       if (captureStates) states.push({beta, mu});
       const finish = reason => ({beta, trace, states, mu, iterations: trace.length, reason});
-      const reason = smallResidual(residual) ? '约束残差'
-        : gradientNorm/Math.max(1, Math.sqrt(2*f)) <= 1e-6 ? '梯度' : null;
+      const reason = smallResidual(residual) ? residualReason
+        : !research && gradientNorm/Math.max(1, Math.sqrt(2*f)) <= 1e-6 ? '梯度' : null;
       if (reason && (!valid || valid(beta))) return finish(reason);
       if (accept && (captureStates || iter === 1) && accept(beta)) return finish('已满足边长检查');
       let accepted = false;
@@ -1410,30 +2258,48 @@ const FoldSolver = (() => {
           let contactWork=0;
           if (protect) ({d,contactWork}=protect(l,rows,beta,d,iter,attempt));
           const stepNorm2 = squaredMotion(d);
-          const stepSize = metric && !modalMetric ? norm(d) : Math.sqrt(stepNorm2);
-          const betaSize = modalMetric ? Math.sqrt(squaredMotion(beta)) : norm(beta);
-          if (stepSize/Math.max(1, betaSize) <= 1e-6) return finish('步长');
+          if (!research) {
+            const stepSize = metric && !modalMetric ? norm(d) : Math.sqrt(stepNorm2);
+            const betaSize = modalMetric ? Math.sqrt(squaredMotion(beta)) : norm(beta);
+            if (stepSize/Math.max(1, betaSize) <= 1e-6) return finish('步长');
+          }
           const trial = vector(n);
           for (let i = 0; i < n; i++) trial[i] = beta[i]+d[i];
-          const trialState = evaluate(rows, trial, start, lambda, false, reference);
+          let trialState = evaluate(rows, trial, start, lambda, false, reference);
+          // Near convergence the edge correction can spend many updates
+          // along almost flat directions. Try one second-order correction
+          // with the same factor. Keep the original LM prediction as the
+          // comparison and leave every geometry/contact acceptance test intact.
+          if (research && !rows.exact && rows.sparse && !protect && !captureStates && n>=120 && iter>=12 &&
+              residual < 1e-10*Math.sqrt(count)*scale) {
+            const correction=curvatureStep(rows,beta,d,l);
+            if (squaredMotion(correction)<=stepNorm2) {
+              const extra=vector(n);
+              for(let i=0;i<n;i++)extra[i]=trial[i]+correction[i];
+              const curved=evaluate(rows,extra,start,lambda,false,reference);
+              if(curved.f<trialState.f*.99){trial.set(extra);trialState=curved;}
+            }
+          }
           const reduction = f-trialState.f;
           // With (H + μG)d = -g + Aᵀλ, use λᵀAd. Only hard active rows give Ad=b.
           const predicted = 0.5*(mu*stepNorm2-dot(gradient,d)-contactWork);
           const rho = predicted > 0 ? reduction/predicted : -Infinity;
           if (rho > 1e-4 && reduction > 0) {
             beta = trial;
-            if (gnDrag) {
+            // Do not reuse the tiny final research damping for the next
+            // cursor prediction. It was chosen for a different purpose.
+            if (gnDrag && !research) {
               gnDrag.pose = beta;
               gnDrag.shift = mu+lambda;
               gnDrag.version = rows.factor.version;
             }
-            mu = Math.max(mu*Math.max(1/3, 1-(2*rho-1)**3), muMin);
+            mu = Math.max(mu*Math.max(minFactor, 1-(2*rho-1)**3), muMin);
             // Let the interactive path publish before the next frame and Hessian assembly.
-            if (accept && !captureStates && iter < 300) {
+            if ((accept || research) && !captureStates && iter < 300) {
               const converged = smallResidual(trialState.residual);
-              if (accept(beta) || (converged && valid && valid(beta))) {
+              if (accept?.(beta) || (converged && (valid ? valid(beta) : research))) {
                 trace.push(trialState.residual);
-                return finish(converged ? '约束残差' : '已满足边长检查');
+                return finish(converged ? residualReason : '已满足边长检查');
               }
               // The caller can retry a shorter protected prediction. The
               // unfinished iterate must never become a displayed pose.
@@ -1454,8 +2320,32 @@ const FoldSolver = (() => {
     throw Error('LM 达到 300 次迭代上限，请调整扰动后重试。');
   }
   function residualNorm(rows,beta) {return (rows.sparse ? sparse.evaluate : evaluate)(rows,beta,beta,0,false).residual;}
-  function supportNodes(model) {
-    return model.fixedFace == null ? [model.fixedNode] : model.faces[model.fixedFace-1];
+  // Only rigid motions that preserve *all* pinned positions are trivial.
+  // Use the current support geometry, since folds can bring pins together.
+  function rigidFrame(model) {
+    if (model.fixedFace!=null || model.fixedPanels?.size) return {rigid:0};
+    const ids=supportNodes(model), pin=ids[0];
+    if (!pin) return {rigid:6};
+    if (ids.length===1) return {rigid:3,pin};
+    const points=model.origin || model.vertices, center=points[pin-1];
+    const offsets=ids.map(i=>difference(points[i-1],center));
+    const span=offsets.reduce((a,b)=>dot(a,a)>dot(b,b)?a:b), length=norm(span);
+    let scale=0;
+    for (const point of points) scale=Math.max(scale,norm(difference(point,center)));
+    const tol=1e-10*scale;
+    if (length<=tol) return {rigid:3,pin};
+    const axis=span.map(x=>x/length);
+    for (const v of offsets) {
+      const a=dot(v,axis);
+      if (norm(v.map((x,k)=>x-a*axis[k]))>tol) return {rigid:0};
+    }
+    return {rigid:1,pin,axis};
   }
-  return {constraints, toMasters, coordinates, dragInput, correctDrag, correctDragSeed, contactInput, transmitsPressure, slidePredictor, edgeError, residualNorm, correct, correctSteps, supportNodes};
+
+  function supportNodes(model) {
+    if (model.fixedNodes) return model.fixedNodes;
+    return model.fixedFace!=null ? model.faces[model.fixedFace-1] : model.fixedNode!=null ? [model.fixedNode] : [];
+  }
+  return {constraints, toMasters, flatInitialBeta, withFixedPanels, withSupports, rigidFrame, displacements, coordinates, dragInput, correctDrag, correctDragSeed, angleSeed, correctAngles, anglesResolved,
+    contactInput, transmitsPressure, slidePredictor, edgeError, mobilityMeter, residualNorm, correct, correctSteps, supportNodes};
 })();

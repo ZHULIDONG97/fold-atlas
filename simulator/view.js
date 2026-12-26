@@ -62,19 +62,23 @@ const paperLight=(()=>{
   return {x:x/d,y:y/d,z:z/d};
 })();
 
-function panelFill(normal,fixed,eye,covered) {
+function panelLighting(normal,highlighted,eye,mask) {
   const [x,y,z]=normal, l=paperLight;
   const view=x*eye[0]+y*eye[1]+z*eye[2];
-  const incidence=(x*l.x+y*l.y+z*l.z)*(view<0?-1:1);
-  // Matte paper reflects diffuse light and transmits a weaker share from
-  // behind. Only the lit side catches the broad, view-dependent reflection.
-  const diffuse=Math.max(incidence,-.53*incidence);
+  const incidence=(x*l.x+y*l.y+z*l.z)*Math.sign(view);
+  const dark=highlighted?[158,111,55]:[48,98,78], bright=highlighted?[249,218,154]:[224,236,199];
+  const color=level=>"rgb("+dark.map((c,k)=>Math.round(c+(bright[k]-c)*level)).join(",")+")";
+  // The cached footprint belongs to the light-facing side only. Keep
+  // soft fill on the reverse side without projecting a silhouette through it.
+  if (incidence<=0) return {fill:color(.35-.68*.53*incidence),mask:null};
   const reflected=2*incidence*Math.abs(view)-(l.x*eye[0]+l.y*eye[1]+l.z*eye[2]);
-  const sheen=incidence>0 && reflected>0 ? reflected**8 : 0;
-  let light=Math.min(1,.35+.68*diffuse+.12*sheen);
-  if (covered) light=.35+.38*(light-.35);
-  const dark=fixed?[158,111,55]:[48,98,78], bright=fixed?[249,218,154]:[224,236,199];
-  return "rgb("+dark.map((c,k)=>Math.round(c+(bright[k]-c)*light)).join(",")+")";
+  const sheen=incidence*Math.max(0,reflected)**8;
+  const diffuse=Math.min(.65,.68*incidence);
+  const fill=color(Math.min(1,.35+diffuse+.12*sheen));
+  // In shadow the diffuse fill remains, but direct reflection vanishes.
+  // Use the same opaque color for partial masks and fully covered pieces.
+  const shadow=mask && color(.35+.38*diffuse);
+  return {fill,shadow,mask};
 }
 
 // Put every silhouette into one path with the same winding. A face that
@@ -103,23 +107,24 @@ function renderPatches(model) {
   return model.renderPieces || model.faces.map((ids,i)=>({ids,owner:i+1}));
 }
 
-function panelTree(model,points,radius,patches=renderPatches(model)) {
+function panelTree(model,points,radius,patches=renderPatches(model),preview=null) {
   const pieces=patches.map(patch=>{
     const {ids,owner,ink}=patch;
     const corners=ids.map((id,k)=>({point:points[id-1],outline:ink?ink[k]:true}));
     const origin=corners[0].point, normal=panelNormal(origin,corners[1].point,corners[2].point);
-    const fixed=owner===model.fixedFace;
-    return {panel:{origin,normal,corners,fixed,patch},corners};
+    const highlighted=owner===preview;
+    return {panel:{origin,normal,corners,highlighted,patch},corners};
   });
   return partitionPanels(pieces,radius*1e-9);
 }
 
-function paintFace(ctx,screen,ink,fill,fixed,dense,mask,whole) {
+function paintFace(ctx,screen,ink,lighting,highlighted,dense,mask=lighting.mask,whole) {
+  const fill=mask===true ? lighting.shadow : lighting.fill;
   ctx.beginPath(); ctx.moveTo(screen[0][0],screen[0][1]);
   for (let i=1;i<screen.length;i++) ctx.lineTo(screen[i][0],screen[i][1]);
   ctx.closePath();ctx.fillStyle=fill;ctx.fill();
   if (dense) {ctx.lineWidth=.8;ctx.strokeStyle=fill;ctx.stroke();}
-  if (mask && mask!==true) paintMask(ctx,mask,screen,fixed,whole || screen);
+  if (mask && mask!==true) paintMask(ctx,mask,screen,lighting.shadow,whole || screen);
   if (ink || (mask && mask!==true)) {
     ctx.beginPath();
     for (let i=0,j=screen.length-1;i<screen.length;j=i++) {
@@ -127,16 +132,14 @@ function paintFace(ctx,screen,ink,fill,fixed,dense,mask,whole) {
       ctx.moveTo(screen[j][0],screen[j][1]);ctx.lineTo(screen[i][0],screen[i][1]);
     }
   }
-  ctx.strokeStyle=fixed?"#89683b":dense?"rgba(55,95,75,.55)":"#496a58";
-  if (!dense) ctx.lineWidth=fixed?1.7:1.15;
+  ctx.strokeStyle=highlighted?"#89683b":dense?"rgba(55,95,75,.55)":"#496a58";
+  if (!dense) ctx.lineWidth=highlighted?1.7:1.15;
   ctx.stroke();
 }
 
 // A BSP split can redraw one panel many times. Intersect its lit region
-// with the fragment in the panel's own coordinates, once for this pose.
-// Reuse the result on camera changes, including views from the underside.
+// with the fragment in the panel's own coordinates.
 function fragmentLight(piece,mask) {
-  if (piece.sourceMask===mask) return piece.fragment;
   const {panel,corners}=piece;
   const [p,q,r]=panel.corners;
   const n=panel.normal.map(Math.abs), axis=n.indexOf(Math.max(...n)),i=(axis+1)%3,j=(axis+2)%3;
@@ -168,34 +171,28 @@ function fragmentLight(piece,mask) {
   for (const poly of lit) {
     for (let i=0,j=poly.length-2;i<poly.length;j=i,i+=2) visible+=poly[j]*poly[i+1]-poly[j+1]*poly[i];
   }
-  piece.sourceMask=mask;
-  piece.fragment=visible<=1e-11?true:visible>=area-1e-11?null:lit;
-  return piece.fragment;
+  return visible<=1e-11?true:visible>=area-1e-11?null:lit;
 }
 
 function paintPanels(ctx,tree,eye,project,masks,dense=false) {
-  // Geometry can persist across camera rotations. Shade the visible side
-  // once per panel for this draw, including all its clipped pieces.
+  // Shade the visible side once per panel, including all its clipped pieces.
   const painted=new Map();
   function paint(piece) {
     let {panel,corners}=piece;
     // Lay down the whole face on its first visit. Nearer pieces redraw over
     // intervening surfaces without leaving transparent antialiasing seams.
-    let mask=masks.get(panel.patch);
-    let fill=painted.get(panel);
-    if (!fill) {
+    let lighting=painted.get(panel);
+    if (!lighting) {
       corners=panel.corners;
-      fill=panelFill(panel.normal,panel.fixed,eye,mask===true);
-      painted.set(panel,fill);
+      lighting=panelLighting(panel.normal,panel.highlighted,eye,masks.get(panel.patch));
+      painted.set(panel,lighting);
     }
     const screen=corners.map(c=>project(c.point));
     const ink=dense || corners!==panel.corners || corners.some(c=>!c.outline) ? corners.map(c=>c.outline) : null;
-    if (mask && mask!==true && corners!==panel.corners) {
-      mask=fragmentLight(piece,mask);
-      if (mask===true) fill=panelFill(panel.normal,panel.fixed,eye,true);
-    }
+    let mask=lighting.mask;
+    if (mask && mask!==true && corners!==panel.corners) mask=fragmentLight(piece,mask);
     const whole=mask && mask!==true && corners!==panel.corners ? panel.corners.map(c=>project(c.point)) : null;
-    paintFace(ctx,screen,ink,fill,panel.fixed,dense,mask,whole);
+    paintFace(ctx,screen,ink,lighting,panel.highlighted,dense,mask,whole);
   }
   function visit(node) {
     if (!node) return;
@@ -268,6 +265,13 @@ function linkOverlap(a,b,src,dst,tol) {
   if (Math.abs(area)<1e-8) return; // Twice the area in CSS pixels squared.
   if (hi>tol) a.behind.push(b);
   if (lo<-tol) b.behind.push(a);
+  if (hi<=tol && lo>=-tol) {
+    // Retain the BSP order for coincident layers. Screen Y points down,
+    // so a negative winding sees the front of the first panel.
+    const first=a.patch.owner<b.patch.owner ? a : b, last=first===a ? b : a;
+    if (first.side<0) last.behind.push(first);
+    else first.behind.push(last);
+  }
 }
 
 // A shadow is a non-zero winding fill. In a dense sheet shared edges in
@@ -300,7 +304,7 @@ function lightContours(topology,patches,xyz) {
       else counts[-id]-=s;
     }
   }
-  const links=[],starts=[],loops=[];
+  const links=[],starts=[];
   for (let i=1;i<counts.length;i++) {
     const n=counts[i];
     if (!n) continue;
@@ -308,6 +312,13 @@ function lightContours(topology,patches,xyz) {
     if (!links[from]) {links[from]=[];starts.push(from);}
     for (let j=0;j<Math.abs(n);j++) links[from].push(to);
   }
+  return traceContours(links,starts);
+}
+
+// A collection of oriented polygons is balanced at each vertex, so
+// following any unused outgoing edge always closes the current loop.
+function traceContours(links,starts) {
+  const loops=[];
   for (const start of starts) while (links[start].length) {
     const loop=[];
     let id=start;
@@ -428,9 +439,50 @@ function subtractLight(receiver,caster,scratch) {
   if (hit) receiver.lit=scratch.slice();
 }
 
+// Adjacent lit pieces may meet halfway along an edge. Split at those
+// vertices, then cancel opposite segments before canvas antialiases them.
+// Keep the winding of holes, including shadows entirely inside a panel.
+function litContours(polys) {
+  if (polys.length<2) return polys;
+  const eps=1e-10, points=[],links=[];
+  const paths=polys.map(poly=>{
+    const ids=[];
+    for (let i=0;i<poly.length;i+=2) {
+      const x=poly[i], y=poly[i+1];
+      let id=points.findIndex(p=>Math.abs(p[0]-x)<eps && Math.abs(p[1]-y)<eps);
+      if (id<0) {id=points.length;points.push([x,y]);links.push([]);}
+      ids.push(id);
+    }
+    return ids;
+  });
+  function connect(a,b) {
+    const reverse=links[b].indexOf(a);
+    if (reverse<0) links[a].push(b);
+    else links[b].splice(reverse,1);
+  }
+  const cuts=[];
+  for (const ids of paths) for (let i=0,j=ids.length-1;i<ids.length;j=i++) {
+    let a=ids[j];
+    const b=ids[i];
+    if (a===b) continue;
+    const [x,y]=points[a],dx=points[b][0]-x,dy=points[b][1]-y,len2=dx*dx+dy*dy;
+    cuts.length=0;
+    for (let k=0;k<points.length;k++) {
+      const u=points[k][0]-x,v=points[k][1]-y,t=u*dx+v*dy,d=u*dy-v*dx;
+      if (t>0 && t<len2 && d*d<eps*eps*len2) cuts.push({t,k});
+    }
+    if (cuts.length) {
+      cuts.sort((u,v)=>u.t-v.t);
+      for (const {k} of cuts) {connect(a,k);a=k;}
+    }
+    connect(a,b);
+  }
+  return traceContours(links,links.keys()).map(loop=>loop.flatMap(i=>points[i]));
+}
+
 // Store only shadowed patches. A true value means total coverage. For
 // partial coverage the remaining lit polygons use the affine basis of
-// the first three corners so the same mask works from either side.
+// the first three corners so the masks stay independent of the camera.
 function panelShadows(patches,points,radius,topology) {
   const l=paperLight, sx=l.x/l.z, sy=l.y/l.z;
   const masks=new Map(), inv=1/(radius||1);
@@ -472,14 +524,15 @@ function panelShadows(patches,points,radius,topology) {
         poly[k]=(vy*x-vx*y)/a.det;poly[k+1]=(ux*y-uy*x)/a.det;
       }
     }
-    masks.set(a.patch,a.lit);
+    const loops=litContours(a.lit);
+    masks.set(a.patch,loops.length ? loops : true);
   }
   return masks;
 }
 
 // Cut the illuminated polygons out of the panel in one even-odd fill,
 // so overlapping occluders do not darken a region repeatedly.
-function paintMask(ctx,mask,screen,fixed,whole) {
+function paintMask(ctx,mask,screen,shadow,whole) {
   const [p,q,r]=whole, ux=q[0]-p[0],uy=q[1]-p[1],vx=r[0]-p[0],vy=r[1]-p[1];
   ctx.beginPath();ctx.moveTo(screen[0][0],screen[0][1]);
   for (let i=1;i<screen.length;i++) ctx.lineTo(screen[i][0],screen[i][1]);
@@ -492,12 +545,11 @@ function paintMask(ctx,mask,screen,fixed,whole) {
     }
     ctx.closePath();
   }
-  // Match panelFill at the ambient floor with 62% opacity.
-  ctx.fillStyle=fixed?"#be945a9e":"#6e92789e";
+  ctx.fillStyle=shadow;
   ctx.fill("evenodd");
 }
 
-function paintSorted(ctx,model,points,eye,project,faces,radius,masks) {
+function paintSorted(ctx,model,points,eye,project,faces,radius,masks,dense,preview=null) {
   // Clip only pairs whose screen bounds overlap. The two scratch buffers
   // alternate at every clip edge and are reused for the entire frame.
   const src=[],dst=[],tol=radius*1e-9;
@@ -527,18 +579,18 @@ function paintSorted(ctx,model,points,eye,project,faces,radius,masks) {
     if (face.low!==face.visit) return;
     if (stack.length===base+1) {
       stack.pop();face.active=false;
-      const {ids,ink,owner}=face.patch, fixed=owner===model.fixedFace;
+      const {ids,ink,owner}=face.patch, highlighted=owner===preview;
       const normal=panelNormal(points[ids[0]-1],points[ids[1]-1],points[ids[2]-1]);
-      const mask=masks.get(face.patch);
+      const lighting=panelLighting(normal,highlighted,eye,masks.get(face.patch));
       // Reuse the fill path if every edge has ink. A partial shadow
       // rebuilds the outline after filling its own path.
-      const edges=ink.every(Boolean) ? null : ink;
-      paintFace(ctx,face.screen,edges,panelFill(normal,fixed,eye,mask===true),fixed,true,mask);
+      const edges=ink && !ink.every(Boolean) ? ink : null;
+      paintFace(ctx,face.screen,edges,lighting,highlighted,dense);
     } else {
       const cycle=stack.splice(base);
       for (const item of cycle) item.active=false;
-      const tree=panelTree(model,points,radius,cycle.map(f=>f.patch));
-      paintPanels(ctx,tree,eye,project,masks,true);
+      const tree=panelTree(model,points,radius,cycle.map(f=>f.patch),preview);
+      paintPanels(ctx,tree,eye,project,masks,dense);
     }
   }
   // Mean depth only breaks ties between patches with no occlusion constraint.
@@ -548,7 +600,11 @@ function paintSorted(ctx,model,points,eye,project,faces,radius,masks) {
 
 // Reuse the horizontal sweep for picking. The halo includes the small
 // barycentric tolerance used by behindTriangle at projected boundaries.
-function visibleNodes(view,projected,faces) {
+function visibleNodes(view,projected,faces,radius) {
+  // A contact stop can leave a tiny clearance between a free tip and a
+  // support. Only that support may yield the hit. A different sheet in
+  // front of the tip still hides it, even at identical screen coordinates.
+  const clearance=Math.min(.75/view.scale,5e-4*radius);
   const order=projected.map((_,i)=>i).sort((i,j)=>projected[i][0]-projected[j][0]);
   const visible=new Array(order.length).fill(true);
   let pad=0, first=0;
@@ -562,14 +618,28 @@ function visibleNodes(view,projected,faces) {
       if (!visible[i] || p[1]<f.top-pad || p[1]>f.bottom+pad || f.patch.ids.includes(i+1)) continue;
       const polygon=f.screen;
       for (let k=2;k<polygon.length;k++) {
-        if (view.behindTriangle(p,polygon[0],polygon[k-1],polygon[k])) {visible[i]=false;break;}
+        if (!view.behindTriangle(p,polygon[0],polygon[k-1],polygon[k])) continue;
+        if (!view.fixed.has(i+1) && f.patch.ids.some(id=>{
+          if (!view.fixed.has(id)) return false;
+          const q=projected[id-1];
+          return Math.abs(p[2]-q[2])<=clearance && Math.hypot(p[0]-q[0],p[1]-q[1])<=clearance*view.scale;
+        })) break;
+        visible[i]=false;break;
       }
     }
   }
   return visible;
 }
 
+const DEFAULT_PAPER_VIEW=[.56,.78], PAPER_SCALE=.43;
+function viewRotation(yaw,pitch) {
+  const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+  const orient=(x,y,z)=>[cy*x-sy*y, -sp*(sy*x+cy*y)-cp*z, -cp*(sy*x+cy*y)+sp*z];
+  return {orient,eye:[-cp*sy,-cp*cy,sp]};
+}
+
 class FoldView {
+  static fixedColor="#856c42";
   constructor(canvas) {
     this.canvas=canvas;
     this.guides=["","-2"].map(suffix=>({
@@ -581,9 +651,9 @@ class FoldView {
     new ResizeObserver(()=>this.draw()).observe(canvas);
   }
   reset() {
-    [this.yaw,this.pitch]=this.model?.initialView || [.56,.78];
+    [this.yaw,this.pitch]=this.model?.initialView || DEFAULT_PAPER_VIEW;
     this.zoom=this.model?.initialZoom || 1;
-    this.selected=null;this.secondary=null;this.hovered=null;this.target=null;
+    this.selected=null;this.secondary=null;this.hovered=null;this.target=null;this.inspected=null;
     this.clearGuide();
     this.draw();
   }
@@ -611,16 +681,140 @@ class FoldView {
     tip.setAttribute("cx",x);tip.setAttribute("cy",y);
     layer.style.visibility="visible";
   }
-  pick(x,y,touch=false) {
-    let nearest=null, distance=touch?21:13, depth=-Infinity;
+  pick(x,y,touch=false,preferFree=true) {
+    const limit=touch?21:13;
+    let nearest=null,distance=limit,depth=-Infinity;
+    let free=null,gap=limit,z=-Infinity;
     this.projected.forEach(([px,py,pz],i) => {
       if (!this.visible[i]) return;
       const d=Math.hypot(x-px,y-py);
       if (d<distance || (Math.abs(d-distance)<.01 && pz>depth)) {
         nearest=i+1;distance=d;depth=pz;
       }
+      if (!this.fixed.has(i+1) && (d<gap || (Math.abs(d-gap)<.01 && pz>z))) {
+        free=i+1;gap=d;z=pz;
+      }
     });
+    // Give a draggable dot priority only where its marker overlaps a
+    // fixed dot. Keep the normal nearest/depth ordering for other picks.
+    if (preferFree && free && this.fixed.has(nearest)) {
+      const a=this.projected[nearest-1],b=this.projected[free-1];
+      if (Math.hypot(a[0]-b[0],a[1]-b[1])<=8.6) return free;
+    }
     return nearest;
+  }
+  // Drawing patches are convex even when the source face is concave.
+  // Compare interpolated depths at the pointer, not face centroids.
+  pickPanel(x,y) {
+    let id=null, depth=-Infinity;
+    for (const f of this.panels) {
+      if (!f.side || x<f.left || x>f.right || y<f.top || y>f.bottom) continue;
+      let a=f.screen.at(-1), inside=true;
+      for (const b of f.screen) {
+        if (f.side*((b[0]-a[0])*(y-a[1])-(b[1]-a[1])*(x-a[0])) < -1e-7) {inside=false;break;}
+        a=b;
+      }
+      if (!inside) continue;
+      const z=a[2]+f.dx*(x-a[0])+f.dy*(y-a[1]);
+      if (z>=depth) {id=f.patch.owner;depth=z;}
+    }
+    return id;
+  }
+  // Use the same one-based IDs and occlusion tests as crease and panel
+  // selection. Labels are canvas ink, so they cannot intercept a drag.
+  drawIds(ctx,w,h) {
+    const {projected,visible}=this, dense=this.model.faces.length>LARGE_MODEL;
+    ctx.save();
+    ctx.textAlign="center";ctx.textBaseline="middle";
+    ctx.font='600 '+(dense?10:11)+'px "Segoe UI",sans-serif';
+    ctx.lineWidth=dense?2.5:3;ctx.strokeStyle="#fcfdf5";
+    // Reserve markers and text in screen space. Only a priority label may
+    // overlap a tiny dot, never a handle, a support or another label.
+    const cols=Math.ceil(w/3)+1,rows=Math.ceil(h/3)+1;
+    if (this.idGrid?.length!==cols*rows) this.idGrid=new Uint8Array(cols*rows);
+    const grid=this.idGrid.fill(0);
+    function box(x,y,rx,ry,mark=0,mask=3) {
+      const x0=Math.max(0,Math.floor((x-rx)/3)),x1=Math.min(cols,Math.ceil((x+rx)/3));
+      const y0=Math.max(0,Math.floor((y-ry)/3)),y1=Math.min(rows,Math.ceil((y+ry)/3));
+      for (let j=y0;j<y1;j++) for (let i=x0;i<x1;i++) {
+        const k=j*cols+i;
+        if (mark) grid[k]|=mark;
+        else if (grid[k]&mask) return false;
+      }
+      return true;
+    }
+    const inside=(x,y)=>x>=0 && x<=w && y>=0 && y<=h;
+    const halfWidth=s=>s.length*(dense?2.9:3.2)+1;
+    const write=(label,x,y,focus,isFace)=>{
+      const half=halfWidth(label),ry=dense?5:6;
+      if (x<half || x>w-half || y<8 || y>h-8 || !box(x,y,half,ry,0,focus?2:3)) return false;
+      box(x,y,half,ry,2);
+      ctx.fillStyle=isFace?(focus?"#164482":"#304f7c"):focus?"#075944":"#294f40";
+      ctx.strokeText(label,x,y);ctx.fillText(label,x,y);
+      return true;
+    };
+    const priority=new Set([this.hovered,this.selected,this.secondary]);
+    for (const edge of this.drive?.selection || []) {priority.add(edge.a);priority.add(edge.b);}
+    const rest=[];
+    for (let i=0;i<projected.length;i++) {
+      const [x,y]=projected[i];
+      if (!visible[i] || !inside(x,y)) continue;
+      const active=priority.has(i+1);
+      if (dense && !active && !this.fixed.has(i+1)) box(x,y,.6,.6,1);
+      else box(x,y,4,4,2);
+      if (!active) rest.push(i+1);
+    }
+    const point=id=>{
+      if (!visible[id-1]) return;
+      const [x,y]=projected[id-1],label="P"+id,dx=halfWidth(label)+6;
+      if (!inside(x,y)) return;
+      const focus=priority.has(id);
+      const offsets=[[dx,-10],[-dx,-10],[dx,10],[-dx,10],[0,-15],[0,15],[dx,0],[-dx,0]];
+      if (dense && !focus) offsets.unshift([0,-10],[0,10]);
+      for (const [u,v] of offsets) if (write(label,x+u,y+v,focus,false)) break;
+    };
+    // A face may use several convex patches. Reuse the renderer's overlap
+    // graph: only potentially covered patches need a depth test at the label.
+    const labeled=new Set(),covered=new Set(),faces=[];
+    const focusFace=this.panelPreview || this.inspected;
+    let focusAnchor;
+    for (const f of this.panels) {
+      for (const other of f.behind) covered.add(other);
+      if (f.side && f.right>=0 && f.left<=w && f.bottom>=0 && f.top<=h) faces.push(f);
+    }
+    const area=f=>(f.right-f.left)*(f.bottom-f.top);
+    faces.sort((a,b)=>area(b)-area(a));
+    const face=f=>{
+      const id=f.patch.owner;
+      if (labeled.has(id)) return;
+      const center=[0,1].map(k=>f.screen.reduce((sum,p)=>sum+p[k],0)/f.screen.length);
+      const place=([u,v])=>{
+        const x=.55*center[0]+.45*u, y=.55*center[1]+.45*v;
+        if (!inside(x,y) || (covered.has(f) && this.pickPanel(x,y)!==id)) return false;
+        if (id===focusFace) focusAnchor ??= [x,y];
+        return write("F"+id,x,y,id===focusFace,true);
+      };
+      if (place(center) || f.screen.some(place)) labeled.add(id);
+    };
+    if (focusFace) for (const f of faces) if (f.patch.owner===focusFace) face(f);
+    priority.forEach(point);
+    // If a hovered face is smaller than its label, keep the nearby node
+    // handle clear and connect the offset text to the visible patch.
+    if (focusAnchor && !labeled.has(focusFace)) {
+      const [x,y]=focusAnchor;
+      for (const [u,v] of [[0,-20],[0,20],[26,-15],[-26,-15],[26,15],[-26,15]]) {
+        if (!write("F"+focusFace,x+u,y+v,true,true)) continue;
+        ctx.save();ctx.lineWidth=1;ctx.strokeStyle="#355478";ctx.beginPath();
+        ctx.moveTo(x,y);ctx.lineTo(x+.55*u,y+.55*v);ctx.stroke();ctx.restore();
+        labeled.add(focusFace);break;
+      }
+    }
+    // Distribute node and face IDs across busy regions; zooming in makes
+    // room for the rest. The original IDs are never renumbered.
+    if (dense) for (const id of rest) if (id%3===0) point(id);
+    faces.forEach(face);
+    for (const id of rest) if (!dense || id%3!==0) point(id);
+    ctx.restore();
   }
   // Compare interpolated camera depth so nodes behind paper cannot be grabbed through it.
   behindTriangle(p,a,b,c) {
@@ -637,36 +831,86 @@ class FoldView {
     const c=Math.cos(this.yaw),s=Math.sin(this.yaw),p=Math.sin(this.pitch);
     return [(c*dx-p*s*dy)/this.scale,(-s*dx-p*c*dy)/this.scale,-Math.cos(this.pitch)*dy/this.scale];
   }
+  // Frame the initial and developed shapes together at the original view.
+  // Drags, temporary supports and changes to the UI must not move the camera.
+  frameSheet(model,initial,flat) {
+    const root=model.rootModel || model;
+    if(this.sheet?.root===root) return;
+    const support=FoldSolver.supportNodes(root);
+    const center=root.viewCenter || [0,1,2].map(k=>support.reduce((s,id)=>s+root.vertices[id-1][k],0)/support.length);
+    const radius=Math.max(...root.vertices.map(p=>Math.hypot(p[0]-center[0],p[1]-center[1],p[2]-center[2]))) || 1;
+    const {orient}=viewRotation(...(root.initialView || DEFAULT_PAPER_VIEW));
+    const unit=PAPER_SCALE*(root.initialZoom||1)/radius;
+    const unfolded=!!flat && flat.every((p,i)=>p.every((x,k)=>x===initial[i][k]));
+    let half=0,up=0,down=0,corner=0;
+    for(const points of flat && !unfolded ? [initial,flat] : [initial]) for(const p of points) {
+      const [x,y]=orient(p[0]-center[0],p[1]-center[1],p[2]-center[2]);
+      half=Math.max(half,unit*Math.abs(x));
+      up=Math.max(up,-unit*y);
+      down=Math.max(down,unit*y);
+      // A diagonal bound lets a flat diagram extend below the left panel.
+      corner=Math.max(corner,unit*(-x*.5-y));
+    }
+    this.sheet={root,center,radius,half,up,down,corner,unfolded};
+  }
+  paperFrame(w,h) {
+    const {unfolded,half,up,down,corner}=this.sheet;
+    // Match the side-by-side and stacked control layouts in studio.css.
+    // These bounds depend on viewport size alone, even with controls hidden.
+    const compact=w>=540 && (h<=500 || (w<=940 && h<=740));
+    const stacked=!compact && w<=940;
+    const margin=Math.min(50,Math.max(16,.03*w));
+    let side=margin+(h<=580?304:288)+5, top=25, bottom=h-60;
+    if(compact) {
+      side=margin+208+5;top=70;bottom=h-10;
+    } else if(stacked) {
+      side=8;
+      top=(w<=540?104:121)+(h<=620?210:h<=740?218:324);
+      bottom=h-(w<375?124:Math.min(162,Math.max(149,.29*w+32)));
+    }
+    const room=w*.5-side, across=half>0 ? room/half : Infinity;
+    let span=Math.min(w,h), clearPanel=0;
+    if(unfolded && !compact && !stacked) {
+      // Fit an already flat diagram beside the tools or let its sloping
+      // edge pass under the panel. Both choices are independent of mode.
+      const edge=(h<=580?280:338)-room*.5;
+      const below=corner+down>0 ? (bottom-edge)/(corner+down) : Infinity;
+      span=Math.min(span,Math.max(across,below));
+      if(span>across) clearPanel=edge+span*corner;
+    } else if(!unfolded || compact) {
+      span=Math.min(span,across);
+      if(up+down>0) span=Math.min(span,Math.max(80,(bottom-top)/(up+down)));
+    }
+    span=Math.max(1,span);
+    const lower=Math.max(clearPanel,top+up*span), upper=bottom-down*span;
+    const y=lower>upper ? (lower+upper)/2 : Math.max(lower,Math.min(upper,h*.52));
+    return {y,span};
+  }
   draw() {
     if (this.drawPattern) {this.drawPattern();return;}
     if (!this.model) return;
     const {ctx,w,h} = sizeCanvas(this.canvas);
     const model = this.model, points = this.points;
-    const support = FoldSolver.supportNodes(model);
-    const center = model.viewCenter || [0,1,2].map(axis=>support.reduce((sum,id)=>sum+model.vertices[id-1][axis],0)/support.length);
-    const radius = Math.max(...model.vertices.map(p => Math.hypot(...p.map((v,k) => v-center[k]))));
-    const scale = this.zoom * Math.min(w*.43,h*.43)/radius;
+    if(this.sheet?.root!==(model.rootModel || model)) this.frameSheet(model,model.vertices);
+    const fixedNodes=FoldSolver.supportNodes(model);
+    const {center,radius}=this.sheet,frame=this.paperFrame(w,h);
+    const scale = this.zoom * frame.span*PAPER_SCALE/radius;
     this.scale=scale;
-    const cy = Math.cos(this.yaw), sy = Math.sin(this.yaw), cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
-    const orient = (x,y,z) => [cy*x-sy*y, -sp*(sy*x+cy*y)-cp*z, -cp*(sy*x+cy*y)+sp*z];
+    const {orient,eye}=viewRotation(this.yaw,this.pitch),sp=eye[2];
     const project = point => {
       const [x,y,z] = orient(...point.map((v,k) => v-center[k]));
-      return [w*.5+x*scale,h*.52+y*scale,z];
-    };
-    const outline = (vertices, projected) => {
-      vertices.forEach((id,k) => {const [x,y] = projected[id-1]; if(k) ctx.lineTo(x,y); else ctx.moveTo(x,y);});
-      ctx.closePath();
+      return [w*.5+x*scale,frame.y+y*scale,z];
     };
     const circle = (x,y,r,fill,stroke) => {
       ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fillStyle=fill; ctx.fill();
       if (stroke) {ctx.strokeStyle=stroke;ctx.lineWidth=1.8;ctx.stroke();}
     };
     const projected = points.map(project); this.projected = projected;
-    const large=model.faces.length>LARGE_MODEL, eye=[-cp*sy,-cp*cy,sp];
+    const large=model.faces.length>LARGE_MODEL;
     if (this.meshModel!==model) {
       this.meshModel=model;
       this.patches=large ? sheetPatches(model) : renderPatches(model);
-      this.maskPoints=null;this.treePoints=null;
+      this.maskPoints=null;
       this.topology=large ? lightTopology(this.patches) : null;
     }
     const patches=this.patches;
@@ -699,49 +943,40 @@ class FoldView {
       ctx.drawImage(off,0,0,sw*q,sh*q);
     }
     ctx.lineJoin="round";
-    if (large) {
-      const faces=patches.map(p=>screenPatch(p,projected)).sort((a,b)=>a.left-b.left);
-      this.visible=visibleNodes(this,projected,faces);
-      paintSorted(ctx,model,points,eye,project,faces,radius,masks);
-    } else {
-      if (this.treePoints!==points || this.treeModel!==model) {
-        this.tree=panelTree(model,points,radius,patches);
-        this.treePoints=points;this.treeModel=model;
-      }
-      paintPanels(ctx,this.tree,eye,project,masks);
-      const surfaces=model.renderPieces ? model.renderPieces.map(piece=>piece.ids) : model.faces;
-      this.visible = projected.map((p,index) => !surfaces.some(face => {
-        if (face.includes(index+1)) return false;
-        const a = projected[face[0]-1];
-        for (let i=1; i<face.length-1; i++) {
-          if (this.behindTriangle(p,a,projected[face[i]-1],projected[face[i+1]-1])) return true;
-        }
-        return false;
-      }));
-    }
+    // Splitting against every plane leaves antialiasing seams even where
+    // there is no overlap. Split only cycles in the actual view, at any size.
+    const faces=patches.map(p=>screenPatch(p,projected)).sort((a,b)=>a.left-b.left);
+    this.fixed=new Set(fixedNodes);
+    this.visible=visibleNodes(this,projected,faces,radius);
+    this.panels=faces;
+    paintSorted(ctx,model,points,eye,project,faces,radius,masks,large,this.panelPreview);
+    this.drive?.renderCreases(ctx,faces);
     // Dense stacks have several visible tips within one marker width.
     // Paint the indicated tip last, without changing the hit test.
     const top=this.secondary ? this.selected : model.stackTip && (this.selected || this.hovered || model.stackTip);
     const drawNode=([x,y],i)=>{
       if (!this.visible[i]) return;
       const id=i+1, second=id===this.secondary, active=second || id===this.selected || id===this.hovered || id===top;
-      if (support.includes(id)) {
-        circle(x,y,5,"#fbf3db","#856c42");
-        ctx.fillStyle="#856c42";ctx.fillRect(x-1.5,y-1.5,3,3);
+      if (this.fixed.has(id)) {
+        circle(x,y,5,"#fbf3db",FoldView.fixedColor);
+        ctx.fillStyle=FoldView.fixedColor;ctx.fillRect(x-1.5,y-1.5,3,3);
       } else {
         if (large && !active) {ctx.fillStyle="rgba(246,248,235,.85)";ctx.fillRect(x-1.3,y-1.3,2.6,2.6);}
         else if (second) circle(x,y,6,"#79ccbd","#1d625c");
         else circle(x,y,active?6:3.6,active?"#f2a778":"#f6f8eb",active?"#98512e":"#4c705d");
       }
-      if (active) {
+      if (active && !this.showIds) {
         ctx.font='600 12px "Segoe UI",sans-serif';ctx.lineWidth=3;ctx.strokeStyle="#f3f5ea";
-        const label=(support.includes(id)?this.fixedPointLabel+" ":"")+"P"+id;
+        const label=(this.fixed.has(id)?this.fixedPointLabel+" ":"")+"P"+id;
         ctx.strokeText(label,x+10,y-7);ctx.fillStyle="#395a46";ctx.fillText(label,x+10,y-7);
       }
     };
-    for (let i=0;i<projected.length;i++) if (i+1!==top && i+1!==this.secondary) drawNode(projected[i],i);
+    // Draw the draggable marker above a coincident support, as picked.
+    for (const id of this.fixed) if (id!==top && id!==this.secondary) drawNode(projected[id-1],id-1);
+    for (let i=0;i<projected.length;i++) if (!this.fixed.has(i+1) && i+1!==top && i+1!==this.secondary) drawNode(projected[i],i);
     if (top) drawNode(projected[top-1],top-1);
     if (this.secondary) drawNode(projected[this.secondary-1],this.secondary-1);
+    if (this.showIds) this.drawIds(ctx,w,h);
     for (const guide of this.guides) if (guide.pointer) this.drawGuide(guide);
     // A compact triad uses the exact camera rotation of the mesh.
     const ox=38, oy=h-53, axes=[[1,0,0],[0,1,0],[0,0,1]];

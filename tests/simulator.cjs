@@ -37,6 +37,329 @@ test("default and solver selection for the built-in models", () => {
   }
 });
 
+test("instantaneous internal DOF agrees with the reference Jacobian ranks", () => {
+  // Independent SVD at each starting pose. Resch has three extra rigid rotations.
+  const expected = {grid:5,miura:1,resch:5,waterbomb:3,squaretwist:1,yoshimura:11,
+    eggbox:1,accordion:6,tray:4,vertex8:5,twinvertex:5,cloth:93,checker:94,crane:15,stack:16};
+  for (const [key,count] of Object.entries(expected)) {
+    const model = S.toMasters(models[key]), rows = S.constraints(model,null);
+    const points = S.coordinates(model,model.initialBeta);
+    const version = rows.factor.version;
+    assert.equal(S.mobilityMeter(model,rows)(points),count,key);
+    assert.equal(rows.factor.version,version);
+  }
+});
+
+test("near-flat Miura keeps one direction on refined copies without modifying the live solver", () => {
+  const m = S.toMasters(models.miura), rows = S.constraints(m,null);
+  const input = S.dragInput(m,rows,1), measure = S.mobilityMeter(m,rows);
+  const error = b => S.edgeError(m,S.coordinates(m,b));
+  let beta = m.initialBeta.slice(), minHeight = Infinity;
+  for (let i = 0; i < 43; i++) {
+    beta = finish(S.correctDrag(input,beta,[0,0,.08],1,b=>error(b)<=5e-5,b=>error(b)<=1e-4,
+      [[1,0,0],[0,0,1]])).beta;
+    const points = S.coordinates(m,beta);
+    minHeight = Math.min(minHeight,Math.max(...points.map(p=>Math.abs(p[2]))));
+    const {factor} = rows, version = factor.version;
+    const buffers = [factor.hessian,factor.numeric,factor.work], saved = buffers.map(x=>x.slice());
+    // Step 41 has a spurious nonzero singular value on the actual pose.
+    const current = measure(points);
+    assert.equal(current,i===40 ? 0 : 1);
+    if (current===0) assert.ok(measure.details.sensitive);
+    assert.equal(finish(measure.recheck(points)).dof,1);
+    assert.equal(measure.details.strict,current);
+    assert.equal(factor.version,version);
+    assert.deepEqual(buffers,saved);
+    assert.deepEqual(points,S.coordinates(m,beta));
+  }
+  assert.ok(minHeight<.03);
+});
+
+test("research drag converges on the actual near-flat Miura poses, including step 41", () => {
+  const m=S.toMasters(models.miura), rows=S.constraints(m,null), meter=S.mobilityMeter(m,rows);
+  const input=S.dragInput(m,rows,1,null,true), original=m.initialBeta.slice();
+  const error=b=>S.edgeError(m,S.coordinates(m,b));
+  let beta=original.slice(), lo=Infinity, hi=-Infinity, minAngle=Infinity;
+  for(let i=0;i<43;i++) {
+    const solution=finish(S.correctDrag(input,beta,[0,0,.08],1,()=>true,b=>error(b)<=1e-4,
+      [[1,0,0],[0,0,1]]));
+    assert.equal(solution.reason,"相对长度残差","no early edge, step or gradient exit");
+    beta=solution.beta;
+    const p=S.coordinates(m,beta);
+    assert.equal(meter(p),1,"step "+(i+1));
+    assert.equal(meter.details.canRecheck,false);
+    assert.ok(meter.details.rms<=1e-12 && meter.details.peak<=5e-11);
+    minAngle=Math.min(minAngle,meter.angles.rms);
+    lo=Math.min(lo,p[0][2]);hi=Math.max(hi,p[0][2]);
+  }
+  assert.ok(minAngle<.5 && lo<-.1 && hi>.1,"actually crossed the flat pose");
+  assert.equal(meter.flat,6);
+  assert.deepEqual(m.initialBeta,original);
+});
+
+test("a tiny step and a small regularized gradient cannot certify a strained research pose",()=>{
+  const m=S.toMasters(models.squaretwist),rows=S.constraints(m,null);
+  const seed=m.initialBeta.slice();
+  seed[0]+=1e-8;
+  const meter=S.mobilityMeter(m,rows);
+  meter(S.coordinates(m,seed));
+  assert.equal(meter.details.canRecheck,true);
+  const result=finish(S.correctDragSeed(S.dragInput(m,rows,1,null,true),seed,()=>true,()=>true,false));
+  assert.equal(result.reason,"相对长度残差");
+  assert.ok(result.iterations>1);
+  assert.equal(meter(S.coordinates(m,result.beta)),1);
+  assert.equal(meter.details.canRecheck,false);
+  // No trial may be published when the geometry check is deliberately denied.
+  const limited=finish(S.correctDragSeed(S.dragInput(m,rows,1,null,true),seed,()=>true,()=>false,false,null,1));
+  assert.equal(limited.limited,true);
+});
+
+test("checking near-flat mobility preserves real locks and distinct folding branches", () => {
+  // Three independent bars locate this vertex even at a very small height.
+  const rigid = {sparse:true,fixedFace:1,free:1,dof:[-1,-1,-1,0],
+    vertices:[[0,0,0],[1,0,0],[0,1,0],[.25,.25,.001]],edges:[[1,4],[2,4],[3,4]]};
+  const measure = S.mobilityMeter(rigid,S.constraints(rigid,null));
+  assert.equal(measure(rigid.vertices),0);
+  assert.equal(measure([...rigid.vertices.slice(0,3),[.25,.25,.0015]]),0);
+
+  // Folding just one straight line of Miura leaves three directions.
+  const m = S.toMasters(models.miura), h = m.vertices[1][1], a = .001;
+  const points = m.vertices.map(([x,y,z])=>y<h ? [x,h+(y-h)*Math.cos(a),(y-h)*Math.sin(a)] : [x,y,z]);
+  assert.ok(S.edgeError(m,points)<1e-12);
+  assert.equal(S.mobilityMeter(m,S.constraints(m,null))(points),3);
+});
+
+test("the same cross crease has two flat directions and one after a right-angle fold", () => {
+  const outline = [[-1,-1],[1,-1],[1,1],[-1,1]];
+  const blank = C.build({outline,creases:[]});
+  assert.equal(S.mobilityMeter(blank,S.constraints(blank,null))(blank.vertices),0);
+  const m = C.build({outline,creases:[[[-1,0],[1,0]],[[0,-1],[0,1]]]});
+  const measure = S.mobilityMeter(m,S.constraints(m,null));
+  assert.equal(measure(m.vertices),2);
+  const folded = m.vertices.map(([x,y])=>x>0 ? [0,y,x] : [x,y,0]);
+  assert.equal(S.edgeError(m,folded),0);
+  assert.equal(measure(folded),1);
+  assert.equal(measure(m.vertices),2);
+});
+
+test("both square twist branches approach four coplanar modes from either end", () => {
+  const m = S.toMasters(models.squaretwist), meter = S.mobilityMeter(m,S.constraints(m,null));
+  // Adjacent half-angle tangents have ratio sqrt(2)-1 or -1/(sqrt(2)-1).
+  // The central diamond stays fixed. Outer corners close parallelograms.
+  function pose(degrees,branch) {
+    const t = degrees*Math.PI/360, k = Math.SQRT2-1;
+    const p = m.vertices.map(()=>[0,0,0]);
+    const turn = ([x,y,z],i) => {
+      for (let n=0; n<i; n++) [x,y]=[-y,x];
+      return [x,y,z];
+    };
+    const factors = branch ? [1,k,-1,-k] : [1,k,k*k,-k];
+    factors.forEach((f,i)=>{
+      const a = 2*Math.atan2(f*Math.sin(t),Math.cos(t)), c = Math.cos(a), s = Math.sin(a);
+      p[12+i] = turn([0,-1,0],i);
+      p[4+2*i] = turn([(c-1)/2,-1-(1+c)/2,-s/Math.SQRT2],i);
+      p[5+2*i] = turn([c,-1-c,-s*Math.SQRT2],i);
+    });
+    for (let i=0; i<4; i++) p[i] = p[4+2*i].map((x,j)=>x+p[5+2*((i+3)%4)][j]-p[12+i][j]);
+    return p;
+  }
+  for (const branch of [0,1]) for (const end of [0,180]) {
+    let priorAngle = 0, priorSigma = 0;
+    for (const distance of [0,.01,.1,1,10]) {
+      const p = pose(Math.abs(end-distance),branch);
+      assert.ok(S.edgeError(m,p)<1e-12);
+      assert.equal(meter(p),distance ? 1 : 4);
+      const {flat,angles,sensitive} = meter.details;
+      assert.equal(flat,4);
+      assert.equal(sensitive,false);
+      const result = finish(meter.spectrum(p));
+      assert.equal(result.index,4);
+      assert.equal(result.counts[1],meter.details.strict);
+      if (!distance) {
+        assert.equal(result.below,1e-6);
+        assert.ok(angles.max<1e-10);
+      } else {
+        assert.ok(angles.rms>priorAngle && result.sigma>priorSigma);
+        priorAngle = angles.rms;
+        priorSigma = result.sigma;
+      }
+    }
+  }
+  // A fixed threshold can still merge distinct modes before the endpoint.
+  const p = pose(.001,0);
+  assert.equal(meter(p),4);
+  const scan = finish(meter.spectrum(p));
+  assert.deepEqual(Array.from(scan.counts),[1,4,4,4]);
+  assert.ok(Math.abs(scan.sigma/5.86247913e-6-1)<.003);
+  assert.ok(meter.details.angles.rms>0);
+});
+
+test("a flat limit requires a planar development and the correct support", () => {
+  for (const [key,flat] of Object.entries({miura:6,resch:14,eggbox:null,yoshimura:17,stack:16,crane:15})) {
+    const m = S.toMasters(models[key]), meter = S.mobilityMeter(m,S.constraints(m,null));
+    const points = S.coordinates(m,m.initialBeta);
+    const result = meter(points);
+    assert.equal(meter.details.flat,flat,key);
+    assert.equal(finish(meter.spectrum(points)).counts[1],result,key);
+  }
+  const blank = C.build(grid(1,()=>false)), meter = S.mobilityMeter(blank,S.constraints(blank,null));
+  assert.equal(meter(blank.vertices),0);
+  assert.equal(meter.details.flat,0);
+  assert.equal(meter.details.angles,null);
+});
+
+test("an unreliable live count cannot erase the flat limit or the crease angles", () => {
+  const m = S.toMasters(models.checker), meter = S.mobilityMeter(m,S.constraints(m,null));
+  const noisy = m.vertices.map(v=>v.slice());
+  noisy[132][2] += .1;
+  assert.equal(meter(noisy),null);
+  assert.equal(meter.details,null);
+  assert.equal(meter.flat,94);
+  assert.ok(meter.angles.max>0);
+  assert.equal(meter(m.vertices),94);
+  assert.equal(meter.angles.max,0);
+});
+
+test("small resolved folds retain their own Jacobian rank on both large sheets", () => {
+  const m = S.toMasters(models.checker), measure = S.mobilityMeter(m,S.constraints(m,null));
+  assert.equal(measure(m.vertices),94);
+  const a = .001;
+  const line = m.vertices.map(([x,y,z]) => x <= 1.5 ? [x,y,z] :
+    [1.5+(x-1.5)*Math.cos(a),y,(x-1.5)*Math.sin(a)]);
+  assert.equal(measure(line),83);
+  assert.equal(measure.details.flat,94);
+  assert.equal(measure.details.sensitive,false);
+  assert.ok(Math.abs(measure.details.angles.max-a*180/Math.PI)<1e-10);
+  assert.equal(measure.details.cutoff,1e-5);
+
+  // Closed-form Miura poses, in degrees. Independent SVD at the baseline
+  // cutoff resolves substantially different ranks even within 0.01°.
+  for (const [angle,expected] of [[0,622],[.0005,480],[.002,188],[.01,108],[.1,94],[1,93]]) {
+    const cloth = runInNewContext("const FOLD_MODELS={};\n"+
+      read("cloth.js").replace("fold: 40","fold: "+angle)+"\nFOLD_MODELS.cloth");
+    const meter = S.mobilityMeter(cloth,S.constraints(cloth,null));
+    assert.equal(meter(cloth.vertices),expected,"angle "+angle);
+    assert.equal(meter.details.cutoff,1e-5);
+    assert.equal(meter.details.flat,622);
+    assert.equal(meter.details.sensitive,false);
+  }
+});
+
+test("near-flat normal noise is distinguished from in-plane strain in drawings", () => {
+  for (const [n,diagonal] of [[8,(i,j)=>(i+j)%2===0],[24,()=>true]]) {
+    const m = C.build(grid(n,diagonal)), rows = S.constraints(m,null);
+    const meter = S.mobilityMeter(m,rows), flat = meter(m.vertices);
+    const unit = Math.min(...rows.restLengths);
+    let seed = 412;
+    const noise = () => ((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/2**31-1)*unit;
+    const normal = new Float64Array(rows.n), planar = normal.slice();
+    for (let j=0; j<rows.n; j+=3) {
+      planar[j] = noise()*1e-5; planar[j+1] = noise()*1e-5; normal[j+2] = noise()*1e-4;
+    }
+    const current = meter(S.coordinates(m,normal));
+    assert.ok(current < flat);
+    assert.equal(meter.details.strict,current);
+    assert.equal(meter.details.flat,flat);
+    assert.equal(meter.details.cutoff,1e-5);
+    assert.ok(meter.details.sensitive && meter.details.angles.rms>0);
+    assert.equal(meter(S.coordinates(m,planar)),flat);
+    assert.equal(meter.details.angles.rms,0);
+    assert.ok(meter.details.sensitive);
+    assert.equal(meter(m.vertices),flat);
+    assert.equal(meter.details.cutoff,1e-5);
+  }
+});
+
+test("current count, flatness and relative residual are invariant to units and orientation", () => {
+  const m = S.toMasters(models.checker), rows = S.constraints(m,null);
+  const beta = Float64Array.from({length:rows.n},(_,i)=>i%3===2 ? 2e-5*Math.sin(i*19) : 0);
+  const points = S.coordinates(m,beta), measure = S.mobilityMeter(m,rows), result = measure(points);
+  assert.ok(measure.details.sensitive);
+  for (const scale of [1e-4,1,1e4]) {
+    const rotate = ([x,y,z]) => [scale*(.6*x+.8*z),scale*y,scale*(.6*z-.8*x)];
+    const copy = {...m,vertices:m.vertices.map(rotate),factorPattern:null};
+    const meter = S.mobilityMeter(copy,S.constraints(copy,null));
+    assert.equal(meter(points.map(rotate)),result);
+    assert.equal(meter.details.strict,measure.details.strict);
+    assert.ok(Math.abs(meter.details.rms/measure.details.rms-1) < 1e-5);
+    assert.equal(meter.details.flat,measure.details.flat);
+    assert.ok(Math.abs(meter.details.angles.rms/measure.details.angles.rms-1)<1e-8);
+  }
+});
+
+test("a noisy moving part cannot unlock an independent, nearly planar rigid part", () => {
+  const m = {sparse:true,fixedFace:1,free:2,dof:[-1,-1,-1,0,1],
+    vertices:[[0,0,0],[1,0,0],[0,1,0],[.25,.25,.001],[0,-1,0]],
+    edges:[[1,4],[2,4],[3,4],[1,5],[2,5]]};
+  const rows = S.constraints(m,null), meter = S.mobilityMeter(m,rows);
+  assert.equal(rows.partCount,2);
+  const pose = (z,y) => [...m.vertices.slice(0,3),[.25,.25,z],[0,y,0]];
+  assert.equal(meter(m.vertices),1);
+  assert.equal(meter(pose(.001,-1.00002)),1);
+  assert.equal(meter(pose(.0015,-1.0002)),1);
+  assert.equal(meter.details.sensitive,true);
+  assert.equal(meter(pose(.001,0)),null);
+  assert.equal(meter.details,null);
+  assert.equal(meter(pose(NaN,-1)),null);
+  assert.equal(meter(pose(.001,-1.4)),null);
+  assert.equal(meter(m.vertices),1);
+  assert.equal(meter.details.sensitive,false);
+});
+
+test("changing master vertices does not change near-threshold mobility", () => {
+  const outline = [[-1,-1],[1,-1],[1,1],[-1,1]];
+  const m = C.build({outline,creases:[[[-1,0],[1,0]],[[0,-1],[0,1]]]});
+  // The two flap displacements also span the affine subspace described
+  // by the original master vertices, including the shared corner.
+  const other = {...m, factorPattern:null,
+    masterVertex:[m.vertices.findIndex(([x,y])=>x===1&&y===-1),m.vertices.findIndex(([x,y])=>x===-1&&y===1)],
+    masterRows:m.vertices.map(([x,y])=>{
+      const index = [];
+      if (x>0) index.push(0);
+      if (y>0) index.push(1);
+      return {index,coef:index.map(()=>1)};
+    })};
+  for (const model of [m,other]) {
+    const meter = S.mobilityMeter(model,S.constraints(model,null));
+    for (const [angle,expected] of [[2e-5,2],[4e-5,1]]) {
+      const p = model.vertices.map(([x,y,z])=>x>0 ? [x*Math.cos(angle),y,x*Math.sin(angle)] : [x,y,z]);
+      assert.equal(meter(p),expected);
+    }
+  }
+});
+
+test("refinement keeps its own factors, rejects inconsistent constraints and handles empty systems", () => {
+  const run = steps => {
+    let state;
+    do state = steps.next(); while (!state.done);
+    return state.value;
+  };
+  const m = S.toMasters(models.checker), rows = S.constraints(m,null), meter = S.mobilityMeter(m,rows);
+  const b = Float64Array.from({length:rows.n},(_,i)=>i%3===2 ? 2e-5*Math.sin(19*i) : 0);
+  const points = S.coordinates(m,b), version = rows.factor.version;
+  const v = meter(points), snapshot = {...meter.details};
+  assert.ok(snapshot.rms>1e-12);
+  const answer = run(meter.recheck(points));
+  assert.ok(answer && answer.rms<=1e-12 && answer.shift>0);
+  assert.deepEqual({...meter.details},snapshot);
+  assert.equal(rows.factor.version,version);
+  assert.deepEqual(S.coordinates(m,b),points);
+  assert.equal(meter(points),v);
+
+  // At zero height the normal gradient vanishes, and a planar correction
+  // cannot recover these four distances. Never publish a partial count.
+  const fixed = {sparse:true,fixedFace:1,free:1,dof:[-1,-1,-1,-1,0],
+    vertices:[[0,0,0],[1,0,0],[0,1,0],[1,1,0],[.3,.2,.001]],
+    edges:[[1,5],[2,5],[3,5],[4,5]]};
+  const check = S.mobilityMeter(fixed,S.constraints(fixed,null));
+  const invalid = fixed.vertices.map(v=>v.slice());
+  invalid[4][2]=0;
+  assert.equal(run(check.recheck(invalid)),null);
+  const blank = C.build({outline:[[-1,-1],[1,-1],[1,1],[-1,1]],creases:[]});
+  const empty = S.mobilityMeter(blank,S.constraints(blank,null));
+  assert.equal(run(empty.recheck(blank.vertices)).dof,0);
+});
+
 test("the paper crane preserves the source numbering, supports and crease assignments", () => {
   assert.match(html, /<option value="crane" data-en="Paper crane">纸鹤<\/option>/);
   const m = models.crane;
