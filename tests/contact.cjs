@@ -242,25 +242,28 @@ function studio(storage,clockStep=15,hash="") {
   const nodes={}, frames=new Map(), noop=()=>{};
   const ctx=new Proxy({},{get:(o,k)=>o[k]??noop});
   function element() {
-    const listeners={}, attrs={}, label={};
+    const listeners={}, attrs={}, label={style:{}};
     return {
       addEventListener(type,f) { (listeners[type]??=[]).push(f); },
       wheel(deltaY) { for(const f of listeners.wheel||[]) f({deltaY,preventDefault:noop}); },
       keydown(e) { for(const f of listeners.keydown||[]) { f(e);if(e.stopped) break; } },
+      input(value) { this.value=value; for (const f of listeners.input||[]) f(); },
       change(value) { this.value=value; for (const f of listeners.change||[]) f(); },
       click() { for (const f of listeners.click||[]) f(); },
       pointer(type,x,y,pointerId=1,pointerType="mouse") {
         for (const f of listeners[type]||[]) f({button:0,pointerId,pointerType,clientX:x,clientY:y,preventDefault:noop});
       },
       clientWidth:1440,clientHeight:900,getBoundingClientRect:()=>({left:0,top:0}),
-      dataset:{},style:{},elements:{x:{},y:{}},parentElement:{classList:{add:noop,remove:noop}},
-      focus:noop,select:noop,appendChild:noop,setPointerCapture:noop,releasePointerCapture:noop,hasPointerCapture:()=>true,
+      dataset:{},style:{},elements:{x:{},y:{}},parentElement:{dataset:{},style:{},classList:{add:noop,remove:noop}},
+      children:[],appendChild(child) {this.children.push(child);},
+      focus:noop,select:noop,setPointerCapture:noop,releasePointerCapture:noop,hasPointerCapture:()=>true,
       getContext:()=>ctx,querySelector:()=>label,querySelectorAll:()=>[],toggleAttribute:noop,
       getAttribute:k=>attrs[k]??"",setAttribute:(k,v)=>{attrs[k]=v;}
     };
   }
   const doc={getElementById:id=>nodes[id]??=element(),querySelector:element,createElement:element,documentElement:{}};
   doc.getElementById("research-notes").hidden=true;
+  doc.getElementById("paper-menu").hidden=true;
   Object.assign(doc.getElementById("model"),{options:[],value:"tray"});
   const win=element();
   let seq=0, time=0;
@@ -3699,7 +3702,7 @@ function recordFills(camera) {
 
 // Use the light's horizontal footprint as a fixture so the expected
 // occluded fraction is independent of how the user views the paper.
-const shadowApi=new Function(read("view.js")+"\nreturn {panelShadows,lightTopology,sheetPatches};")();
+const shadowApi=new Function(read("view.js")+"\nreturn {panelShadows,lightTopology,sheetPatches,clipPanel,boundaryInk};")();
 function projectedQuad(x0,x1,height) {
   return [[x0,0],[x1,0],[x1,1],[x0,1]].map(([x,y])=>{
     const z=typeof height==="function"?height(x):height;
@@ -3976,6 +3979,232 @@ test("turned-over faces share a single ground silhouette and cast no shadow belo
   assert.ok(path[3][1]<path[0][1] && path[0][1]<y);
   camera.pitch=-.9;fills.length=0;camera.draw();
   assert.equal(shadows().length,0);
+});
+
+test("paper presets repaint the current pose and remember the color independently of the model and language",()=>{
+  const data=new Map(), storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const app=studio(storage,.025), {nodes,camera}=app, fills=recordFills(camera);
+  const swatches=nodes["paper-swatches"].children, toggle=nodes["paper-toggle"];
+  const pink=swatches.find(button=>button.children[1].textContent==="淡粉色");
+  assert.ok(pink);
+  assert.equal(camera.paper.hex,"#bacead");
+  assert.equal(swatches[0].getAttribute("aria-pressed"),"true");
+  app.activateModel(models.checker);
+  const {points,masks,model,zoom,yaw,pitch}=camera, canUndo=!nodes.undo.disabled;
+  fills.length=0;toggle.click();
+  assert.equal(toggle.getAttribute("aria-expanded"),"true");
+  pink.click();
+  assert.ok(nodes["paper-menu"].hidden);
+  assert.equal(pink.getAttribute("aria-pressed"),"true");
+  assert.equal(swatches[0].getAttribute("aria-pressed"),"false");
+  assert.equal(nodes["paper-input"].value,"#f5c3d2");
+  assert.equal(nodes["paper-sample"].style.fill,"#f5c3d2");
+  assert.equal(nodes["paper-code"].textContent,"#F5C3D2");
+  const panels=fills.filter(p=>p.fill.startsWith("rgb("));
+  assert.ok(panels.length>=model.faces.length);
+  assert.ok(panels.every(p=>p.fill==="rgb(245,195,210)"));
+  assert.equal(camera.points,points);assert.equal(camera.masks,masks);
+  assert.equal(camera.model,model);assert.equal(!nodes.undo.disabled,canUndo);
+  assert.deepEqual([camera.zoom,camera.yaw,camera.pitch],[zoom,yaw,pitch]);
+  nodes.language.click();nodes.model.change("miura");nodes.reset.click();
+  assert.equal(pink.children[1].textContent,"Light pink");
+  assert.equal(toggle.getAttribute("aria-label"),"Appearance");
+  assert.equal(nodes["paper-mode"].title,"Panel color · Light pink");
+  assert.equal(camera.paper.hex,"#f5c3d2");
+  assert.equal(studio(storage).camera.paper.hex,"#f5c3d2");
+});
+
+test("custom paper previews in the editor, and persists on change",()=>{
+  const data=new Map([["foldatlas-panel-color","invalid"]]);
+  const storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const {nodes,camera,editor}=studio(storage,.025);
+  assert.equal(camera.paper.hex,"#bacead");
+  nodes["edit-pattern"].click();editor.action("square");
+  const draft=editor.draft, fills=recordFills(camera);
+  nodes["paper-toggle"].click();
+  nodes["paper-input"].input("#443758");
+  assert.equal(camera.paper.lightLines,true);
+  assert.ok(fills.some(p=>p.fill==="rgba(68,55,88,.52)"));
+  assert.equal(data.get("foldatlas-panel-color"),"invalid");
+  nodes["paper-input"].change("#443758");
+  assert.equal(editor.draft,draft);
+  assert.equal(data.get("foldatlas-panel-color"),"#443758");
+  assert.equal(nodes["paper-custom"].dataset.selected,"true");
+  assert.equal(studio(storage).camera.paper.hex,"#443758");
+});
+
+test("choosing a color or dismissing the palette leaves the active crease selected",()=>{
+  const app=driveStudio(), toggle=app.nodes["paper-toggle"];
+  app.select(0);
+  const edge=app.drive.selected, points=app.camera.points;
+  toggle.click();
+  assert.ok(app.key("Escape",{target:toggle}));
+  assert.ok(app.nodes["paper-menu"].hidden);
+  assert.equal(app.drive.selected,edge);
+  toggle.click();app.nodes["paper-swatches"].children[1].click();
+  assert.equal(app.camera.paper.hex,"#f5c3d2");
+  assert.equal(app.drive.selected,edge);assert.equal(app.camera.points,points);
+});
+
+test("background presets, custom colors and the three display toggles persist independently",()=>{
+  const data=new Map([["foldatlas-background-color","bad value"]]);
+  const storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const {nodes,camera,canvas}=studio(storage,.025), view=canvas.parentElement;
+  const {points,model,masks,zoom}=camera, toggle=nodes["paper-toggle"];
+  const controls=["show-grid","show-nodes","show-shadows"].map(id=>nodes[id]);
+  const swatch=name=>nodes["paper-swatches"].children.find(b=>b.children[1].textContent===name);
+  assert.equal(view.style.background,"");
+  assert.ok(controls.every(b=>b.getAttribute("aria-pressed")==="true"));
+  toggle.click();swatch("淡粉色").click();
+  toggle.click();nodes["background-mode"].click();swatch("纯白色").click();
+  assert.equal(view.style.background,"#ffffff");
+  assert.equal(camera.paper.hex,"#f5c3d2");
+  toggle.click();
+  for(const button of controls) {
+    button.click();
+    assert.equal(button.getAttribute("aria-pressed"),"false");
+    assert.equal(nodes["paper-menu"].hidden,false);
+  }
+  assert.equal(view.dataset.grid,"off");
+  nodes["paper-input"].input("#283145");
+  assert.equal(view.dataset.backdrop,"dark");
+  assert.equal(data.get("foldatlas-background-color"),"#ffffff");
+  nodes["paper-input"].change("#283145");
+  assert.equal(camera.points,points);assert.equal(camera.masks,masks);
+  assert.equal(camera.model,model);assert.equal(camera.zoom,zoom);
+  const again=studio(storage,.025);
+  assert.deepEqual(again.camera.display,{grid:false,nodes:false,shadows:false,dark:true});
+  assert.equal(again.camera.paper.hex,"#f5c3d2");
+  assert.equal(again.canvas.parentElement.style.background,"#283145");
+  again.nodes["show-nodes"].click();again.nodes.model.change("miura");again.nodes.reset.click();
+  assert.deepEqual(again.camera.display,{grid:false,nodes:true,shadows:false,dark:true});
+  toggle.click();swatch("默认").click();
+  assert.equal(view.style.background,"");assert.equal(view.dataset.backdrop,"default");
+  assert.equal(view.dataset.grid,"off");
+  assert.equal(studio(storage).canvas.parentElement.style.background,"");
+});
+
+test("hidden markers leave node picking, numbering and the angle control active",()=>{
+  const app=driveStudio(), {canvas,camera,nodes,select,aim,drive}=app;
+  const ctx=canvas.getContext("2d"), numbers=[];
+  let markers=0;
+  ctx.arc=ctx.fillRect=()=>markers++;
+  ctx.fillText=name=>{if (/^[PF]\d+$/.test(name)) numbers.push(name);};
+  camera.draw();assert.ok(markers>0);markers=0;
+  const pick=()=>camera.projected.map(([x,y])=>camera.pick(x,y));
+  const visible=pick(),points=camera.points;
+  nodes["show-nodes"].click();
+  assert.equal(camera.points,points);assert.deepEqual(pick(),visible);
+  assert.ok(nodes.undo.disabled);assert.ok(visible.some(id=>id && !camera.fixed.has(id)));
+  select(0);nodes["show-ids"].click();
+  assert.ok(numbers.includes("P"+drive.selected.a) && numbers.includes("F1"));
+  aim(40);angleNear(drive.angle,40);
+  assert.equal(markers,0);
+  nodes["show-nodes"].click();assert.ok(markers>0);
+  assert.ok(camera.showIds);angleNear(drive.angle,40);
+});
+
+test("switching off cast shadows skips the floor and panel masks, retaining lighting and depth",()=>{
+  const {camera,nodes,canvas}=studio(), button=nodes["show-shadows"];
+  nodes.model.change("resch");
+  camera.points=JSON.parse(readFileSync(join(__dirname,"fixtures","resch-shadow.json"),"utf8"));
+  const fills=recordFills(camera);
+  let floor=0;
+  canvas.getContext("2d").drawImage=()=>floor++;
+  camera.draw();
+  const pose=camera.points, cached=camera.masks, visible=camera.visible;
+  assert.ok(floor>0 && fills.some(p=>p.rule==="evenodd"));
+  floor=0;fills.length=0;button.click();
+  assert.equal(floor,0);assert.ok(!fills.some(p=>p.rule==="evenodd"));
+  assert.ok(new Set(fills.map(p=>p.fill)).size>1);
+  assert.deepEqual(camera.visible,visible);assert.equal(camera.points,pose);
+  button.click();
+  assert.equal(camera.masks,cached);
+  assert.ok(floor>0 && fills.some(p=>p.rule==="evenodd"));
+  button.click();
+  camera.points=pose.map(p=>p.slice());camera.draw();
+  assert.equal(camera.maskPoints,pose); // The hidden pass did no work.
+  button.click();
+  assert.equal(camera.maskPoints,camera.points);
+  assert.notEqual(camera.masks,cached);assert.deepEqual(camera.masks,cached);
+  button.click();nodes.model.change("checker");
+  assert.equal(camera.maskPoints,null);assert.equal(camera.topology,null);
+  button.click();assert.equal(camera.maskPoints,camera.points);
+  assert.equal(camera.topology.loops.length,1);
+});
+
+test("draft grid and markers can be hidden without changing the drawn sheet",()=>{
+  const {nodes,editor,canvas}=studio(), ctx=canvas.getContext("2d");
+  nodes["edit-pattern"].click();editor.action("square");
+  const draft=editor.draft, graph=editor.mesh;
+  let dots=0,grid=0;
+  ctx.stroke=()=>{if(ctx.strokeStyle==="#cdd7c9") grid++;};
+  ctx.arc=()=>dots++;
+  editor.draw();assert.ok(grid && dots);
+  grid=dots=0;nodes["show-grid"].click();assert.equal(grid,0);assert.ok(dots);
+  dots=0;nodes["show-nodes"].click();assert.equal(dots,0);
+  nodes["show-grid"].click();assert.ok(grid);assert.equal(dots,0);
+  assert.equal(editor.draft,draft);assert.equal(editor.mesh,graph);
+});
+
+test("the research footer explains the unit circle after entry and yields to tool prompts",()=>{
+  const app=studio(),{nodes}=app;
+  const original=nodes.hint.textContent;
+  nodes["research-toggle"].click();settleEntry(app);
+  const guide=nodes.hint.textContent;
+  assert.match(guide,/点击折痕.*单位圆.*调节折角/);
+  assert.doesNotMatch(guide,/空白|滚轮/);
+  nodes["fix-crease"].click();assert.match(nodes.hint.textContent,/固定当前折角/);
+  nodes["fix-crease"].click();assert.equal(nodes.hint.textContent,guide);
+  nodes.language.click();assert.match(nodes.hint.textContent,/unit circle/);
+  nodes.language.click();nodes.model.change("checker");settleEntry(app);
+  assert.equal(nodes.hint.textContent,guide);
+  nodes["research-toggle"].click();
+  assert.equal(nodes.hint.textContent,original);
+});
+
+test("paper borders follow only exposed sheet edges, including dense meshes and concave drawings",()=>{
+  const {camera}=studio(), ctx=camera.canvas.getContext("2d");
+  const drawing=C.build({outline:[[0,0],[3,0],[3,1],[1,1],[1,3],[0,3]],creases:[]});
+  const two=C.build({outline:[[0,0],[2,0],[2,1],[0,1]],creases:[[[1,0],[1,1]]]});
+  const key=(a,b)=>[a.slice(0,2).join(),b.slice(0,2).join()].sort().join("/");
+  for (const [model,width] of [[two,2.1],[drawing,2.1],[models.miura,2.1],[models.checker,1.7],[models.cloth,1.7]]) {
+    const borders=[], strokes=[];
+    let start,path;
+    ctx.beginPath=()=>{path=[];};
+    ctx.moveTo=(x,y)=>{start=[x,y];};
+    ctx.lineTo=(x,y)=>{if(start) path.push(key(start,[x,y]));start=[x,y];};
+    ctx.stroke=()=>{
+      if(ctx.strokeStyle!=="#496a58") return;
+      if(ctx.lineWidth===width) borders.push(...path);
+      else strokes.push(...path);
+    };
+    camera.model=model;camera.points=model.vertices;camera.pitch=1.1;camera.yaw=.5;
+    camera.draw();
+    const edges=new Map();
+    for(const face of model.faces) face.forEach((a,i)=>{
+      const b=face[(i+1)%face.length], id=[a,b].sort().join("-");
+      edges.set(id,edges.has(id)?null:key(camera.projected[a-1],camera.projected[b-1]));
+    });
+    const expected=[...edges.values()].filter(Boolean).sort();
+    assert.ok(expected.length>0);
+    assert.deepEqual(borders.sort(),expected);
+    if(model===drawing) assert.equal(strokes.length,0); // No triangulation diagonals.
+    if(model===two) assert.equal(strokes.length,2); // One shared crease, once per panel.
+  }
+});
+
+test("clipping a panel retains the weight of its paper edges without drawing a cut",()=>{
+  const {clipPanel,boundaryInk}=shadowApi;
+  const corners=plate.map(point=>({point,outline:boundaryInk}));
+  for(const side of [-1,1]) {
+    const piece=clipPanel(corners,plate.map(p=>p[0]),side);
+    assert.equal(piece.length,4);
+    piece.forEach(({point,outline},i)=>{
+      const cut=point[0]===0 && piece[(i+3)%4].point[0]===0;
+      assert.equal(outline,cut?false:boundaryInk);
+    });
+  }
 });
 
 test("fixed and free panels use the same paper palette on both sides",()=>{

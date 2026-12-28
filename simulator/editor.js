@@ -29,7 +29,8 @@ const draftWords={
 };
 
 class PatternEditor {
-  constructor(canvas,onBuild) {
+  constructor(canvas,onBuild,display) {
+    this.display=display;
     this.canvas=canvas;this.onBuild=onBuild;this.language="zh";
     this.bar=document.getElementById("draft-tools");
     this.status=document.getElementById("hint");
@@ -263,7 +264,9 @@ class PatternEditor {
     const toolbar=this.bar.getBoundingClientRect(),canvasRect=this.canvas.getBoundingClientRect();
     const underTools=cx>=toolbar.left-canvasRect.left && cx<=toolbar.right-canvasRect.left;
     const top=Math.min(cy-18,Math.max(54,underTools?toolbar.bottom-canvasRect.top+9:0));
-    ctx.save();ctx.strokeStyle="#788e81";ctx.fillStyle="#4b6658";ctx.lineWidth=1;
+    ctx.save();ctx.lineWidth=1;
+    ctx.strokeStyle=this.display.dark?"#a9beb3":"#788e81";
+    ctx.fillStyle=this.display.dark?"#e4efe8":"#4b6658";
     ctx.beginPath();
     ctx.moveTo(0,cy);ctx.lineTo(right,cy);ctx.lineTo(right-6,cy-3);
     ctx.moveTo(right,cy);ctx.lineTo(right-6,cy+3);
@@ -301,15 +304,18 @@ class PatternEditor {
       form.style.top=Math.max(6,Math.min(h-form.offsetHeight-6,above>=6?above:y+12))+"px";
     }
     const step=this.tickStep(scale),gap=scale*step/4;
-    ctx.beginPath();
-    for (let x=cx%gap;x<w;x+=gap) {ctx.moveTo(x,0);ctx.lineTo(x,h);}
-    for (let y=cy%gap;y<h;y+=gap) {ctx.moveTo(0,y);ctx.lineTo(w,y);}
-    ctx.lineWidth=.65;ctx.strokeStyle="#cdd7c9";ctx.stroke();
+    const {grid,nodes,dark}=this.display;
+    if (grid) {
+      ctx.beginPath();
+      for (let x=cx%gap;x<w;x+=gap) {ctx.moveTo(x,0);ctx.lineTo(x,h);}
+      for (let y=cy%gap;y<h;y+=gap) {ctx.moveTo(0,y);ctx.lineTo(w,y);}
+      ctx.lineWidth=.65;ctx.strokeStyle=dark?"#ebf5f033":"#cdd7c9";ctx.stroke();
+    }
     const {outline,closed,creases}=this.draft;
     if (outline.length) {
       ctx.beginPath();outline.forEach((p,i)=>i?ctx.lineTo(...screen(p)):ctx.moveTo(...screen(p)));
-      if (closed) {ctx.closePath();ctx.fillStyle="rgba(255,255,247,.63)";ctx.fill();}
-      ctx.lineWidth=2.3;ctx.strokeStyle="#305a48";ctx.stroke();
+      if (closed) {ctx.closePath();ctx.fillStyle=this.paperFill;ctx.fill();}
+      ctx.lineWidth=2.7;ctx.strokeStyle=dark?"#d7eadc":"#305a48";ctx.stroke();
     }
     this.drawAxes(ctx,w,h,cx,cy,scale,step);
     ctx.beginPath();for (const [a,b] of creases) line(a,b);
@@ -317,16 +323,18 @@ class PatternEditor {
     const anchor=this.anchor() || (closed?this.press?.p:null);
     const tip=this.hover;
     if (anchor && tip) {
-      ctx.beginPath();line(anchor,tip);ctx.setLineDash([6,4]);ctx.strokeStyle="#a56136";ctx.lineWidth=1.5;ctx.stroke();ctx.setLineDash([]);
+      ctx.beginPath();line(anchor,tip);ctx.setLineDash([6,4]);ctx.strokeStyle=dark?"#ffca90":"#a56136";ctx.lineWidth=1.5;ctx.stroke();ctx.setLineDash([]);
     }
-    for (const p of this.mesh.points) dot(p,3.6,"#fffff5","#426a55");
-    if (!closed && outline.length) dot(outline[0],5,"#f4d6a2","#966c38");
-    if (anchor) dot(anchor,5,"#f4d6a2","#966c38");
+    if (nodes) {
+      for (const p of this.mesh.points) dot(p,3.6,"#fffff5","#426a55");
+      if (!closed && outline.length) dot(outline[0],5,"#f4d6a2","#966c38");
+      if (anchor) dot(anchor,5,"#f4d6a2","#966c38");
+    }
     if (tip) {
       dot(tip,4,"#fbecce","#986c3c");
       const [x,y]=screen(tip);
       const label="("+tip.map(v=>Number(v.toFixed(4))).join(", ")+")";
-      ctx.font="12px Consolas,monospace";ctx.fillStyle="#564a32";
+      ctx.font="12px Consolas,monospace";ctx.fillStyle=dark?"#ffebd1":"#564a32";
       ctx.fillText(label,Math.max(4,Math.min(w-ctx.measureText(label).width-4,x+8)),Math.max(15,y-9));
     }
   }

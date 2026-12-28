@@ -23,7 +23,7 @@ const spectrumNote=document.getElementById("spectrum-note");
 const rankNote=document.getElementById("rank-note");
 const rigidityValue=document.getElementById("rigidity-value");
 const researchKey="foldatlas-research";
-const editor=new PatternEditor(canvas,activateModel);
+const editor=new PatternEditor(canvas,activateModel,camera.display);
 const options=Array.from(menu.options,option=>({option,zh:option.text,en:option.dataset.en}));
 const textByLanguage={
   zh:{
@@ -46,6 +46,8 @@ const textByLanguage={
     title:"实时折纸",models:"选择折纸构型",reset:"还原构型与视角",exportFile:"导出当前构型为 FOLD",
     undo:"撤销上一步折叠",undoOverlap:"上一构型有面板相交 · 关闭面板接触后可撤销",
     canvas:canvas.getAttribute("aria-label"),fixedPoint:"固定点",panel:"金色方点为固定节点",pin:"仅固定金色节点 P{n}",
+    researchHint:"点击折痕，再拖动单位圆上的点调节折角",
+    freeNodes:"拖动自由节点折叠",pressHidden:"向下拖动 P{n} 推动各层 · 向上拉开",
     gestures:"拖动白点折叠 · 拖动空白旋转 · 滚轮缩放",touch:"拖白点折叠 · 拖空白旋转 · 双指拖不同白点折叠 · 其他位置捏合缩放",
     drag:"正在拖动 P{n}",dual:"双指折叠 · P{n} 和 P{m}",fixed:"固定节点 P{n}",onPanel:"P{n} 已随面板整组固定",
     keys:"P{n} · 方向键移动节点",blocked:"此方向的位移受刚性约束限制",dependent:"P{n} 的位置仍由其他固定节点和面板刚性决定",unresolved:"本步未达到研究精度，保留上一构形",
@@ -73,8 +75,10 @@ const textByLanguage={
     rigidityNote:"Rigidity error is the L2 norm of edge length changes, in model length units.",
     title:"Live origami",models:"Choose an origami model",reset:"Reset model and view",exportFile:"Export current model as FOLD",
     undo:"Undo last fold",undoOverlap:"The previous pose has intersecting panels. Turn off contact to undo.",
-    canvas:"3D origami. Drag a white vertex to fold. Drag the background to rotate. Touch two different white vertices to fold both. Pinch elsewhere or scroll to zoom. With the view focused, use the bracket keys to select a vertex, the arrow keys to move it, and Escape to deselect.",
+    canvas:"3D origami. Drag a free vertex to fold. Drag the background to rotate. Touch two different free vertices to fold both. Pinch elsewhere or scroll to zoom. With the view focused, use the bracket keys to select a vertex, the arrow keys to move it, and Escape to deselect.",
     fixedPoint:"Fixed",panel:"Gold squares mark fixed vertices",pin:"Gold vertex P{n} fixed",
+    researchHint:"Select a crease, then drag the point on the unit circle to adjust the fold angle.",
+    freeNodes:"Drag a free vertex to fold",pressHidden:"Drag P{n} down to push the stack · Pull up to open",
     gestures:"Drag a vertex to fold · Drag background to rotate · Scroll to zoom",touch:"Drag one or two vertices to fold · Swipe background to rotate · Pinch elsewhere to zoom",
     drag:"Dragging P{n}",dual:"Folding P{n} and P{m}",fixed:"Fixed vertex P{n}",onPanel:"P{n} is on the fixed panel",
     keys:"P{n} · Use arrow keys to move",blocked:"Rigid constraints limit motion in this direction",dependent:"Other pinned nodes and rigid panels still determine P{n}’s position",unresolved:"Research tolerance not reached · Keeping the previous pose",
@@ -195,17 +199,207 @@ function showHint(kind="idle",node=0) {
       return;
     }
     if(model.stackLayers) {
-      hint.textContent=stackContact ? words.press.replace("{n}",model.stackTip) : words.freeStack;
+      const press=camera.display.nodes?words.press:words.pressHidden;
+      hint.textContent=stackContact ? press.replace("{n}",model.stackTip) : words.freeStack;
+      return;
+    }
+    if (menu.value==="custom" && model.faces.length===1 && model.fixedFace) {
+      hint.textContent=draftWords[language].single;
+      return;
+    }
+    if (researchEnabled && camera.drive) {
+      hint.textContent=(fixedNodes.length?"":words.floating+" · ")+words.researchHint;
+      return;
+    }
+    if (!camera.display.nodes || researchEnabled) {
+      hint.textContent=fixedNodes.length ? words.freeNodes : words.floating;
       return;
     }
     const support=fixedNodes.length>1 ? words.panel :
       fixedNodes.length ? words.pin.replace("{n}",fixedNodes[0]) : words.floating;
     hint.textContent=support+" · "+(matchMedia("(pointer:coarse)").matches?words.touch:words.gestures);
-    if (menu.value==="custom" && model.faces.length===1 && model.fixedFace) hint.textContent=draftWords[language].single;
   } else if(kind==="drag" && gesture?.second) {
     hint.textContent=words.dual.replace("{n}",node).replace("{m}",gesture.second.node);
   } else hint.textContent=words[kind].replace("{n}",node);
 }
+
+// Appearance belongs to the view. These controls never modify a pose,
+// its constraints, or the folding history.
+const appearance=(()=>{
+  const get=id=>document.getElementById(id);
+  const viewport=canvas.parentElement, display=camera.display;
+  const picker=get("paper-picker"), toggle=get("paper-toggle");
+  const panel=get("paper-menu"), swatches=get("paper-swatches");
+  const input=get("paper-input"), code=get("paper-code"), custom=get("paper-custom");
+  function read(key) {
+    try {return localStorage.getItem("foldatlas-"+key);} catch {return null;}
+  }
+  function save(key,value) {
+    try {localStorage.setItem("foldatlas-"+key,value);} catch { /* Session only. */ }
+  }
+  const controls=[
+    ["grid","格点","Grid","背景格点","Background grid"],
+    ["nodes","节点","Nodes","节点标记","Node markers"],
+    ["shadows","阴影","Shadows","投射阴影","Cast shadows"]
+  ].map(([name,zh,en,detailZh,detailEn])=>{
+    const button=get("show-"+name), key="show-"+name;
+    function set(on) {
+      display[name]=on;
+      button.setAttribute("aria-pressed",String(on));
+      if (name==="grid") viewport.dataset.grid=on?"on":"off";
+    }
+    set(read(key)!=="off");
+    button.addEventListener("click",()=>{
+      set(!display[name]);
+      save(key,display[name]?"on":"off");
+      if (name==="nodes" && hintKind==="idle") showHint();
+      if (name!=="grid" || editor.active) camera.draw();
+    });
+    return {button,zh,en,detailZh,detailEn};
+  });
+  const paper={
+    id:"paper",key:"panel-color",zh:"面板颜色",en:"Panel color",
+    colors:[
+      [defaultPaper,"豆绿色","Sage"],
+      ["#f5c3d2","淡粉色","Light pink"],
+      ["#b5d5ef","雾蓝色","Mist blue"],
+      ["#d3c4ec","浅紫色","Lilac"],
+      ["#f5cea4","浅杏色","Apricot"],
+      ["#f4eedc","象牙白","Ivory"]
+    ],
+    apply(hex) {
+      camera.paper=paperMaterial(hex);
+      editor.paperFill=camera.paper.draft;
+    }
+  };
+  const background={
+    id:"background",key:"background-color",zh:"背景颜色",en:"Background",
+    colors:[
+      ["default","默认","Default"],
+      ["#ffffff","纯白色","White"],
+      ["#faf1dd","暖米色","Cream"],
+      ["#fcebf1","淡粉色","Blush"],
+      ["#e6eff9","冰蓝色","Ice blue"],
+      ["#28343c","石墨灰","Graphite"]
+    ],
+    apply(value) {
+      // The default restores the original gradients, including the drafting view.
+      viewport.style.background=value==="default"?"":value;
+      display.dark=value!=="default" && isDarkColor(colorChannels(value));
+      viewport.dataset.backdrop=value==="default"?"default":display.dark?"dark":"light";
+    }
+  };
+  const palettes=[paper,background], sample=value=>value==="default"?"#f2f4eb":value;
+  let current=paper;
+  function applyColor(palette,value) {
+    palette.value=value;
+    palette.apply(value);
+    const hex=sample(value);
+    get(palette.id+"-sample").style.fill=hex;
+    palette.button.querySelector("i").style.backgroundColor=hex;
+  }
+  for (const palette of palettes) {
+    palette.button=get(palette.id+"-mode");
+    palette.button.addEventListener("click",()=>{current=palette;labels();});
+    const saved=read(palette.key);
+    applyColor(palette,/^#[0-9a-f]{6}$/i.test(saved)?saved.toLowerCase():palette.colors[0][0]);
+  }
+  const options=paper.colors.map((_,i)=>{
+    const button=document.createElement("button"), chip=document.createElement("span");
+    const name=document.createElement("span");
+    button.type="button";chip.className="paper-chip";
+    button.appendChild(chip);button.appendChild(name);
+    button.addEventListener("click",()=>select(current.colors[i][0],true));
+    swatches.appendChild(button);
+    return {button,chip,name};
+  });
+  function updateSelection() {
+    const value=current.value, hex=sample(value);
+    if (input.value!==hex) input.value=hex;
+    const index=current.colors.findIndex(color=>color[0]===value);
+    custom.dataset.selected=String(index===-1);
+    code.textContent=value==="default" ? (language==="en"?"Default":"默认") : hex.toUpperCase();
+    options.forEach(({button},i)=>button.setAttribute("aria-pressed",String(i===index)));
+    for (const palette of palettes) {
+      const preset=palette.colors.find(color=>color[0]===palette.value);
+      const name=preset?preset[language==="en"?2:1]:palette.value.toUpperCase();
+      palette.button.title=palette[language]+" · "+name;
+    }
+  }
+  function labels() {
+    const en=language==="en", label=en?"Appearance":"外观设置";
+    get("paper-label").textContent=toggle.title=label;
+    toggle.setAttribute("aria-label",label);
+    for (const c of controls) {
+      c.button.querySelector("span").textContent=c[language];
+      c.button.title=en?c.detailEn:c.detailZh;
+    }
+    for (const palette of palettes) {
+      palette.button.querySelector("span").textContent=palette[language];
+      palette.button.setAttribute("aria-pressed",String(palette===current));
+    }
+    panel.dataset.palette=current.id;
+    swatches.setAttribute("aria-labelledby",current.id+"-mode");
+    const other=en?"Custom color":"自定义颜色";
+    get("paper-custom-label").textContent=other;
+    input.setAttribute("aria-label",other);
+    options.forEach(({name,chip},i)=>{
+      const [value,zh,text]=current.colors[i];
+      name.textContent=en?text:zh;
+      chip.style.backgroundColor=sample(value);
+      chip.dataset.dark=String(value!=="default" && isDarkColor(colorChannels(value)));
+    });
+    updateSelection();
+  }
+  function select(value,persist=false) {
+    if (current.value!==value) {
+      applyColor(current,value);
+      updateSelection();
+      camera.draw();
+    }
+    if (persist) {save(current.key,value);close(true);}
+  }
+  function close(refocus=false) {
+    panel.hidden=true;toggle.setAttribute("aria-expanded","false");
+    if (refocus) toggle.focus({preventScroll:true});
+  }
+  toggle.addEventListener("click",()=>{
+    if (!panel.hidden) {close();return;}
+    panel.hidden=false;toggle.setAttribute("aria-expanded","true");
+    panel.scrollTop=0;
+    current.button.focus({preventScroll:true});
+  });
+  get("palette-modes").addEventListener("keydown",e=>{
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key==="ArrowLeft" || e.key==="ArrowRight") {
+      current=current===paper?background:paper;
+      labels();
+      current.button.focus();
+    } else if (e.key==="ArrowDown") {
+      const i=current.colors.findIndex(color=>color[0]===current.value);
+      (options[i]?.button || input).focus();
+    } else return;
+    e.preventDefault();
+  });
+  swatches.addEventListener("keydown",e=>{
+    const i=options.findIndex(item=>item.button===e.target);
+    if (i<0 || e.altKey || e.ctrlKey || e.metaKey) return;
+    const step={ArrowLeft:-1,ArrowRight:1,ArrowUp:-3,ArrowDown:3}[e.key];
+    if (!step) return;
+    e.preventDefault();
+    options[(i+step+options.length)%options.length].button.focus({preventScroll:true});
+  });
+  input.addEventListener("input",()=>select(input.value));
+  input.addEventListener("change",()=>select(input.value,true));
+  for (const event of ["pointerdown","focusin"]) window.addEventListener(event,e=>{
+    if (!panel.hidden && !picker.contains(e.target)) close();
+  });
+  window.addEventListener("keydown",e=>{
+    if (panel.hidden || e.key!=="Escape") return;
+    e.preventDefault();close(true);
+  });
+  return {labels};
+})();
 
 function setLanguage(value) {
   language=value==="en"?"en":"zh";
@@ -231,7 +425,7 @@ function setLanguage(value) {
   languageButton.textContent=english?"中文":"English";languageButton.lang=english?"zh-CN":"en";
   languageButton.title=english?"切换到中文":"Switch to English";
   languageButton.setAttribute("aria-label",languageButton.title);
-  labelIds();
+  labelIds();appearance.labels();
   researchToggle.querySelector("span").textContent=words.research;
   researchInfo.title=words.info;
   researchInfo.setAttribute("aria-label",words.info);
@@ -466,7 +660,7 @@ function syncResearch(saveEntry=false) {
   measureMobility=null;
   drive.activate(null,rows);
   labelSupports();
-  if(researchPanel.hidden) return;
+  if(researchPanel.hidden) {showHint();return;}
 
   // Refinement can move touching panels into each other. Start every
   // research projection unguarded, including sessions restored on load.
@@ -513,6 +707,7 @@ function syncResearch(saveEntry=false) {
     drive.activate(model,rows);
     labelSupports();
     updateMeasurements();
+    showHint();
     if(run.frame) camera.draw();
   }
   advance();
