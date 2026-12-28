@@ -6,7 +6,7 @@
   <title>Rigid Origami Simulator · Fold Atlas</title>
   <link rel="stylesheet" href="studio.css?v=f1bf2b11af">
   <script defer src="models.js"></script><script defer src="cloth.js?v=633b8ba989"></script><script defer src="solver.js?v=4d6a051551"></script>
-  <script defer src="hinge.js?v=7d1d198279"></script><script defer src="drive.js?v=b41aef2a76"></script>
+  <script defer src="hinge.js?v=7d1d198279"></script><script defer src="drive.js?v=56357dc9ad"></script>
   <script defer src="compatibility.js?v=ed06a81571"></script><script defer src="compatibility-ui.js?v=925e5da1fc"></script>
   <script defer src="contact.js?v=1107aa3864"></script>
   <script defer src="view.js?v=ea1d182f18"></script><script defer src="pattern.js?v=2e7da7ffe1"></script>
@@ -227,9 +227,9 @@
       </button>
     </div>
     <div class="hinge-feedback">
-      <button id="hinge-less" type="button">减小 5°</button>
+      <button id="hinge-less" type="button" aria-label="减小折角 5°"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12"/></svg></button>
       <span id="hinge-motion"></span>
-      <button id="hinge-more" type="button">增大 5°</button>
+      <button id="hinge-more" type="button" aria-label="增大折角 5°"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12M8 2v12"/></svg></button>
     </div>
     <div id="hinge-message" role="status" hidden></div>
   </form>

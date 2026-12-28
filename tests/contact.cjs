@@ -318,6 +318,22 @@ function turn(d,pointerType="mouse") {
 }
 const angleNear=(a,b)=>assert.ok(Math.abs(a-b)<1e-7,a+" vs "+b);
 
+test("angle step buttons keep their icons, accessible labels and signed 5° steps across languages",()=>{
+  const {drive:d,select,settle}=driveStudio();
+  select(0);
+  const start=d.angle;
+  for(const [en,less,more] of [[true,"Decrease angle 5°","Increase angle 5°"],[false,"减小折角 5°","增大折角 5°"]]) {
+    d.language(en);
+    for(const [button,label] of [[d.less,less],[d.more,more]]) {
+      assert.equal(button.getAttribute("aria-label"),label);
+      assert.equal(button.title,label);
+      assert.ok(!button.textContent,"language changes must not overwrite the icon");
+    }
+    d.less.click();settle();angleNear(d.angle,start-5);
+    d.more.click();settle();angleNear(d.angle,start);
+  }
+});
+
 test("a fixed angle circle changes the pose, preserves camera independence and makes one undo edit",()=>{
   const {canvas,camera,nodes,select,drive:d,settle}=driveStudio();
   const before=camera.points;

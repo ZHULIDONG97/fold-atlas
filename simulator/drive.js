@@ -113,8 +113,6 @@ class FoldDrive {
     this.tip.querySelector("span").textContent=w.tip;
     document.getElementById("hinge-actual-label").textContent=w.actual;
     document.getElementById("hinge-target-label").textContent=w.target;
-    this.less.textContent=en?"Less 5°":"减小 5°";
-    this.more.textContent=en?"More 5°":"增大 5°";
     this.tip.title=w.legend;
     this.controlTotal.querySelector("span").textContent=w.drives;
     this.clearFixedButton.querySelector("span").textContent=w.clearFixed;
