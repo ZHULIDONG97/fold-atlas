@@ -3,12 +3,12 @@
   --control:#08745e;
   --fixed:#856c42;--locked:#000;
   font-family:"Instrument Sans","Microsoft YaHei UI","PingFang SC",sans-serif;
-  color:#203d32; background:#f2f4eb;
+  color:#203d32; background:#fff;
 }
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;overflow:hidden}
-.viewport{position:relative;width:100%;height:100%;height:100dvh;isolation:isolate;
-  background:radial-gradient(ellipse at 50% 40%,#fcfcf5,#edf1e5 90%)}
+.viewport{position:relative;width:100%;height:100%;height:100dvh;isolation:isolate;background:#fff}
+.viewport[data-backdrop=gradient]{background:radial-gradient(ellipse at 50% 40%,#fcfcf5,#edf1e5 90%)}
 .viewport[data-backdrop=dark] .studio-identity{color:#fcfff7;text-shadow:0 1px 3px #10271966}
 .viewport[data-backdrop=dark] .studio-identity>span{color:#edf4ea}
 .viewport[data-backdrop=dark] .mark i{background:#e0f0e3}
@@ -312,7 +312,7 @@ button:is([aria-expanded=true],[aria-checked=true],[aria-pressed=true]){
 #endpoint-editor input:focus-visible{outline:2px solid #74977a}
 #endpoint-editor input[aria-invalid=true]{border-color:#ab634a}
 #endpoint-editor button{width:24px;height:24px;color:#28553e;background:#e2ecde}
-.viewport.drafting{background:radial-gradient(ellipse at 50% 40%,#f9faf1,#e9eee2 90%)}
+.viewport.drafting[data-backdrop=gradient]{background:radial-gradient(ellipse at 50% 40%,#f9faf1,#e9eee2 90%)}
 #hint[data-error]{color:#94472e}
 @media(max-width:540px){
   .model-actions{top:59px;left:13px;right:13px;gap:6px}.draft-tools{gap:4px 8px;padding:7px}

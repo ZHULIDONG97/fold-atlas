@@ -3799,8 +3799,12 @@ test("flipping coincident panels shows the opposite layer without self-shadowing
     assert.equal(cam.masks.size,0);
     const paper=fills.filter(p=>p.fill.startsWith("rgb("));
     assert.equal(paper.length,2);
-    const [r,g]=paper[1].fill.match(/\d+/g).map(Number);
-    assert.equal(r>g,pitch<0);
+    // Compare with the unhighlighted layers instead of assuming a green tint.
+    cam.panelPreview=null;fills.length=0;cam.draw();
+    const base=fills.filter(p=>p.fill.startsWith("rgb("));
+    assert.equal(paper[1].fill!==base[1].fill,pitch<0);
+    assert.equal(paper[0].fill!==base[0].fill,pitch>0);
+    cam.panelPreview=1;
   }
 });
 
@@ -3981,13 +3985,48 @@ test("turned-over faces share a single ground silhouette and cast no shadow belo
   assert.equal(shadows().length,0);
 });
 
+test("fresh views start with ivory panels and a white background, including without storage",()=>{
+  const unavailable={getItem(){throw Error("private");},setItem(){throw Error("private");}};
+  for(const storage of [{getItem:()=>null},unavailable]) {
+    const {nodes,camera,canvas}=studio(storage);
+    nodes.model.change("checker");
+    const fills=recordFills(camera);
+    camera.draw();
+    const panels=()=>fills.filter(p=>p.fill.startsWith("rgb("));
+    assert.equal(panels().length,camera.model.faces.length);
+    assert.ok(panels().every(p=>p.fill==="rgb(244,238,220)"));
+    assert.equal(canvas.parentElement.style.background,"#ffffff");
+    assert.equal(nodes["paper-mode"].title,"面板颜色 · 象牙白");
+    assert.equal(nodes["background-mode"].title,"背景颜色 · 纯白色");
+    assert.equal(nodes["paper-input"].value,"#f4eedc");
+    assert.equal(nodes["paper-sample"].style.fill,"#f4eedc");
+    nodes["background-mode"].click();
+    assert.equal(nodes["paper-input"].value,"#ffffff");
+    assert.equal(nodes["background-sample"].style.fill,"#ffffff");
+    fills.length=0;camera.pitch=-.9;camera.draw();
+    const underside=panels();
+    assert.ok(underside.length>0 && underside.every(p=>p.fill===underside[0].fill));
+    const [r,g,b]=underside[0].fill.match(/\d+/g).map(Number);
+    assert.ok(244>r && r>g && g>b && b>160);
+  }
+});
+
+test("previously chosen sage and the original gradient survive the default change",()=>{
+  const saved={"foldatlas-panel-color":"#BACEAD","foldatlas-background-color":"default"};
+  const {nodes,camera,canvas}=studio({getItem:k=>saved[k]});
+  assert.equal(camera.paper.hex,"#bacead");
+  assert.equal(canvas.parentElement.dataset.backdrop,"gradient");
+  assert.equal(nodes["paper-mode"].title,"面板颜色 · 豆绿色");
+  assert.equal(nodes["background-mode"].title,"背景颜色 · 浅绿渐变");
+});
+
 test("paper presets repaint the current pose and remember the color independently of the model and language",()=>{
   const data=new Map(), storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
   const app=studio(storage,.025), {nodes,camera}=app, fills=recordFills(camera);
   const swatches=nodes["paper-swatches"].children, toggle=nodes["paper-toggle"];
   const pink=swatches.find(button=>button.children[1].textContent==="淡粉色");
   assert.ok(pink);
-  assert.equal(camera.paper.hex,"#bacead");
+  assert.equal(camera.paper.hex,"#f4eedc");
   assert.equal(swatches[0].getAttribute("aria-pressed"),"true");
   app.activateModel(models.checker);
   const {points,masks,model,zoom,yaw,pitch}=camera, canUndo=!nodes.undo.disabled;
@@ -4018,7 +4057,7 @@ test("custom paper previews in the editor, and persists on change",()=>{
   const data=new Map([["foldatlas-panel-color","invalid"]]);
   const storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
   const {nodes,camera,editor}=studio(storage,.025);
-  assert.equal(camera.paper.hex,"#bacead");
+  assert.equal(camera.paper.hex,"#f4eedc");
   nodes["edit-pattern"].click();editor.action("square");
   const draft=editor.draft, fills=recordFills(camera);
   nodes["paper-toggle"].click();
@@ -4062,7 +4101,7 @@ test("background presets, custom colors and the three display toggles persist in
   const {points,model,masks,zoom}=camera, toggle=nodes["paper-toggle"];
   const controls=["show-ids","show-nodes","show-shadows"].map(id=>nodes[id]);
   const swatch=name=>nodes["paper-swatches"].children.find(b=>b.children[1].textContent===name);
-  assert.equal(view.style.background,"");
+  assert.equal(view.style.background,"#ffffff");
   const pressed=()=>controls.map(b=>b.getAttribute("aria-pressed"));
   assert.deepEqual(pressed(),["false","true","true"]);
   toggle.click();swatch("淡粉色").click();
@@ -4089,12 +4128,12 @@ test("background presets, custom colors and the three display toggles persist in
   again.nodes["show-nodes"].click();again.nodes.model.change("miura");again.nodes.reset.click();
   assert.equal(again.camera.showIds,true);
   assert.deepEqual(again.camera.display,{nodes:true,shadows:false,dark:true});
-  toggle.click();swatch("默认").click();
-  assert.equal(view.style.background,"");assert.equal(view.dataset.backdrop,"default");
+  toggle.click();swatch("浅绿渐变").click();
+  assert.equal(view.style.background,"");assert.equal(view.dataset.backdrop,"gradient");
   controls[0].click();
   const reloaded=studio(storage);
   assert.equal(reloaded.camera.showIds,false);
-  assert.equal(reloaded.canvas.parentElement.style.background,"");
+  assert.equal(reloaded.canvas.parentElement.dataset.backdrop,"gradient");
 });
 
 test("hidden markers leave node picking, numbering and the angle control active",()=>{
@@ -4220,8 +4259,9 @@ test("clipping a panel retains the weight of its paper edges without drawing a c
   }
 });
 
-test("fixed and free panels use the same paper palette on both sides",()=>{
+test("fixed and free panels keep the sage shading on both sides",()=>{
   const app=studio(), {camera}=app, fills=recordFills(camera);
+  app.nodes["paper-swatches"].children.find(b=>b.children[1].textContent==="豆绿色").click();
   const drawing=C.build({outline:[[0,0],[2,0],[2,1],[0,1]],creases:[[[1,0],[1,1]]]});
   function colors(pitch) {
     camera.pitch=pitch;

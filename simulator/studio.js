@@ -266,12 +266,12 @@ const appearance=(()=>{
   const paper={
     id:"paper",key:"panel-color",zh:"面板颜色",en:"Panel color",
     colors:[
-      [defaultPaper,"豆绿色","Sage"],
+      [defaultPaper,"象牙白","Ivory"],
       ["#f5c3d2","淡粉色","Light pink"],
       ["#b5d5ef","雾蓝色","Mist blue"],
       ["#d3c4ec","浅紫色","Lilac"],
       ["#f5cea4","浅杏色","Apricot"],
-      ["#f4eedc","象牙白","Ivory"]
+      [sageColor,"豆绿色","Sage"]
     ],
     apply(hex) {
       camera.paper=paperMaterial(hex);
@@ -281,21 +281,21 @@ const appearance=(()=>{
   const background={
     id:"background",key:"background-color",zh:"背景颜色",en:"Background",
     colors:[
-      ["default","默认","Default"],
       ["#ffffff","纯白色","White"],
+      ["gradient","浅绿渐变","Soft green"],
       ["#faf1dd","暖米色","Cream"],
       ["#fcebf1","淡粉色","Blush"],
       ["#e6eff9","冰蓝色","Ice blue"],
       ["#28343c","石墨灰","Graphite"]
     ],
     apply(value) {
-      // The default restores the original gradients, including the drafting view.
-      viewport.style.background=value==="default"?"":value;
-      display.dark=value!=="default" && isDarkColor(colorChannels(value));
-      viewport.dataset.backdrop=value==="default"?"default":display.dark?"dark":"light";
+      const gradient=value==="gradient";
+      viewport.style.background=gradient?"":value;
+      display.dark=!gradient && isDarkColor(colorChannels(value));
+      viewport.dataset.backdrop=gradient?"gradient":display.dark?"dark":"light";
     }
   };
-  const palettes=[paper,background], sample=value=>value==="default"?"#f2f4eb":value;
+  const palettes=[paper,background], sample=value=>value==="gradient"?"#f2f4eb":value;
   let current=paper;
   function applyColor(palette,value) {
     palette.value=value;
@@ -308,7 +308,10 @@ const appearance=(()=>{
     palette.button=get(palette.id+"-mode");
     palette.button.addEventListener("click",()=>{current=palette;labels();});
     const saved=read(palette.key);
-    applyColor(palette,/^#[0-9a-f]{6}$/i.test(saved)?saved.toLowerCase():palette.colors[0][0]);
+    // Previously "default" was saved when the user picked the pale green gradient.
+    const gradient=palette===background && (saved==="default" || saved==="gradient");
+    const color=/^#[0-9a-f]{6}$/i.test(saved)?saved.toLowerCase():palette.colors[0][0];
+    applyColor(palette,gradient?"gradient":color);
   }
   const options=paper.colors.map((_,i)=>{
     const button=document.createElement("button"), chip=document.createElement("span");
@@ -324,7 +327,7 @@ const appearance=(()=>{
     if (input.value!==hex) input.value=hex;
     const index=current.colors.findIndex(color=>color[0]===value);
     custom.dataset.selected=String(index===-1);
-    code.textContent=value==="default" ? (language==="en"?"Default":"默认") : hex.toUpperCase();
+    code.textContent=value==="gradient" ? (language==="en"?"Gradient":"渐变") : hex.toUpperCase();
     options.forEach(({button},i)=>button.setAttribute("aria-pressed",String(i===index)));
     for (const palette of palettes) {
       const preset=palette.colors.find(color=>color[0]===palette.value);
@@ -353,7 +356,7 @@ const appearance=(()=>{
       const [value,zh,text]=current.colors[i];
       name.textContent=en?text:zh;
       chip.style.backgroundColor=sample(value);
-      chip.dataset.dark=String(value!=="default" && isDarkColor(colorChannels(value)));
+      chip.dataset.dark=String(isDarkColor(colorChannels(sample(value))));
     });
     updateSelection();
   }

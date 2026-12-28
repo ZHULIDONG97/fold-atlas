@@ -64,7 +64,7 @@ const paperLight=(()=>{
 
 // Preset swatches represent the lit, flat sheet. Compute a material once
 // per choice. Only the light level and shadow coverage vary while folding.
-const defaultPaper="#bacead";
+const defaultPaper="#f4eedc", sageColor="#bacead";
 function colorChannels(hex) {
   return [1,3,5].map(i=>parseInt(hex.slice(i,i+2),16));
 }
@@ -75,7 +75,7 @@ function blendPaper(from,to,t) {
   return "rgb("+from.map((v,k)=>Math.round(v+(to[k]-v)*t)).join(",")+")";
 }
 function paperMaterial(hex=defaultPaper) {
-  if (hex===defaultPaper) return {
+  if (hex===sageColor) return {
     hex, shade:t=>blendPaper([48,98,78],[224,236,199],t),
     draft:"rgba(255,255,247,.63)", lightLines:false
   };
@@ -88,8 +88,8 @@ function paperMaterial(hex=defaultPaper) {
     draft:"rgba("+base.join(",")+",.52)", lightLines
   };
 }
-const sagePaper=paperMaterial();
-function panelLighting(normal,highlighted,eye,mask,paper=sagePaper) {
+const defaultMaterial=paperMaterial();
+function panelLighting(normal,highlighted,eye,mask,paper=defaultMaterial) {
   const [x,y,z]=normal, l=paperLight;
   const view=x*eye[0]+y*eye[1]+z*eye[2];
   const incidence=(x*l.x+y*l.y+z*l.z)*Math.sign(view);
@@ -236,7 +236,7 @@ function fragmentLight(piece,mask) {
   return visible<=1e-11?true:visible>=area-1e-11?null:lit;
 }
 
-function paintPanels(ctx,tree,eye,project,masks,dense=false,paper=sagePaper) {
+function paintPanels(ctx,tree,eye,project,masks,dense=false,paper=defaultMaterial) {
   // Shade the visible side once per panel, including all its clipped pieces.
   const painted=new Map();
   function paint(piece) {
@@ -603,7 +603,7 @@ function paintMask(ctx,mask,screen,shadow,whole) {
   ctx.fill("evenodd");
 }
 
-function paintSorted(ctx,model,points,eye,project,faces,radius,masks,dense,preview=null,paper=sagePaper) {
+function paintSorted(ctx,model,points,eye,project,faces,radius,masks,dense,preview=null,paper=defaultMaterial) {
   // Clip only pairs whose screen bounds overlap. The two scratch buffers
   // alternate at every clip edge and are reused for the entire frame.
   const src=[],dst=[],tol=radius*1e-9;
@@ -693,7 +693,7 @@ class FoldView {
   static fixedColor="#856c42";
   constructor(canvas) {
     this.canvas=canvas;
-    this.paper=sagePaper;
+    this.paper=defaultMaterial;
     this.display={nodes:true,shadows:true,dark:false};
     this.guides=["","-2"].map(suffix=>({
       layer:document.getElementById("drag-guide"+suffix),
