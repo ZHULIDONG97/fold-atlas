@@ -11,9 +11,7 @@ html,body{height:100%;margin:0;overflow:hidden}
 .viewport[data-backdrop=gradient]{background:radial-gradient(ellipse at 50% 40%,#fcfcf5,#edf1e5 90%)}
 .viewport[data-backdrop=dark] .studio-identity{color:#fcfff7;text-shadow:0 1px 3px #10271966}
 .viewport[data-backdrop=dark] .studio-identity>span{color:#edf4ea}
-.viewport[data-backdrop=dark] .mark i{background:#e0f0e3}
-.viewport[data-backdrop=dark] .mark b{background:#89c7af}
-.viewport[data-backdrop=dark] .mark em{background:#619c84}
+.viewport[data-backdrop=dark] .mark{--shade1:#407f6a;--shade2:#a3ddc7;--shade3:#c3efdc;--shade4:#70b997;--shade5:#e5f4e4;--shade6:#6db092;--wordmark:#f7f9ff}
 #mesh{display:block;width:100%;height:100%;touch-action:none;user-select:none;cursor:grab}
 #mesh:active,#mesh[data-cursor=drag]{cursor:grabbing}
 #mesh[data-cursor=node]{cursor:move}
@@ -24,15 +22,12 @@ html,body{height:100%;margin:0;overflow:hidden}
 #drag-tip-2{fill:#228577}
 .topbar{position:absolute;top:max(20px,env(safe-area-inset-top));left:clamp(16px,3vw,50px);right:clamp(16px,3vw,50px);
   display:flex;align-items:center;justify-content:space-between;gap:9px;pointer-events:none}
-h1{display:flex;align-items:center;gap:10px;margin:0;font:650 26px/1 "Bricolage Grotesque","Segoe UI",sans-serif;letter-spacing:-1.35px}
-.mark{position:relative;display:inline-block;width:32px;height:32px;transform:rotate(-5deg)}
-.mark>*{position:absolute;inset:0;background:#173f39;clip-path:polygon(2% 25%,50% 6%,30% 86%)}
-.mark b{background:#4a8b73;clip-path:polygon(50% 6%,100% 22%,30% 86%)}
-h1 a{display:flex;align-items:center;gap:inherit;color:inherit;text-decoration:none;pointer-events:auto}
+h1{margin:0}
+h1 a{display:block;overflow:hidden;pointer-events:auto}
+.mark{display:block;height:32px;width:auto;stroke:none}
 h1 a:focus-visible{outline:2px solid #987746;outline-offset:4px}
 .studio-identity{display:grid;gap:1px;flex:none;white-space:nowrap}.studio-identity>span{font-size:12px;color:#52685a}
 @media(max-width:540px){.studio-identity>span{font-size:10px}}
-.mark em{background:#9ebbaa;clip-path:polygon(100% 22%,79% 88%,30% 86%)}
 .tools{position:relative;pointer-events:auto;display:flex;align-items:center;padding:3px;border:1px solid #cbd5c9;
   border-radius:8px;background:#fcfdf8ed;box-shadow:0 2px 8px #2d49350a}
 select,button{font:inherit;color:inherit;cursor:pointer;background:transparent;border:0}
@@ -325,7 +320,7 @@ button:is([aria-expanded=true],[aria-checked=true],[aria-pressed=true]){
 @media(max-width:540px){
   .model-actions{top:59px;left:13px;right:13px;gap:6px}.draft-tools{gap:4px 8px;padding:7px}
   .model-actions>button{padding-inline:9px;gap:6px}
-  .topbar{top:12px;left:13px;right:13px}h1{font-size:21px;gap:6px}.mark{width:26px;height:26px}
+  .topbar{top:12px;left:13px;right:13px}.mark{height:26px}
   .tools select{max-width:clamp(80px,28vw,150px);margin-right:2px}
   #language{padding:0 5px}.tools>button:not(#language),#paper-toggle{width:27px}
   footer{bottom:13px;font-size:11px;padding:5px 9px;white-space:normal;text-align:center;width:max-content;max-width:calc(100% - 22px)}
@@ -336,12 +331,12 @@ button:is([aria-expanded=true],[aria-checked=true],[aria-pressed=true]){
 }
 @media(max-width:475px){
   .studio-identity>span{display:none}
-  h1 a{font-size:18px;gap:4px}
+  .mark{height:23px}
   .tools{flex:1}.tools select{flex:1;max-width:none}
   .model-actions:lang(en)>button,.model-actions:lang(en) #research-toggle{font-size:11px;padding-inline:5px}
 }
 @media(max-width:412px){
-  h1 a{font-size:0;gap:0}
+  h1 a{width:26px}.mark{height:26px}
 }
 @media(max-width:365px){
   #language:lang(en){font-size:0}
