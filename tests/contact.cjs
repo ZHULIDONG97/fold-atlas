@@ -4046,15 +4046,25 @@ test("choosing a color or dismissing the palette leaves the active crease select
   assert.equal(app.drive.selected,edge);assert.equal(app.camera.points,points);
 });
 
+test("P3 is the first appearance switch and the simulator has no dotted backdrop",()=>{
+  const html=read("index.html");
+  const row=html.match(/<div id="display-options">([\s\S]*?)<\/div>/)[1];
+  assert.deepEqual([...row.matchAll(/id="(show-[^"]+)"/g)].map(m=>m[1]),["show-ids","show-nodes","show-shadows"]);
+  assert.equal(html.match(/id="show-ids"/g).length,1);
+  assert.doesNotMatch(html+read("studio.js"),/show-grid|背景格点/);
+  assert.doesNotMatch(read("studio.css"),/--dot:|data-grid=|\.viewport::before/);
+});
+
 test("background presets, custom colors and the three display toggles persist independently",()=>{
   const data=new Map([["foldatlas-background-color","bad value"]]);
   const storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
   const {nodes,camera,canvas}=studio(storage,.025), view=canvas.parentElement;
   const {points,model,masks,zoom}=camera, toggle=nodes["paper-toggle"];
-  const controls=["show-grid","show-nodes","show-shadows"].map(id=>nodes[id]);
+  const controls=["show-ids","show-nodes","show-shadows"].map(id=>nodes[id]);
   const swatch=name=>nodes["paper-swatches"].children.find(b=>b.children[1].textContent===name);
   assert.equal(view.style.background,"");
-  assert.ok(controls.every(b=>b.getAttribute("aria-pressed")==="true"));
+  const pressed=()=>controls.map(b=>b.getAttribute("aria-pressed"));
+  assert.deepEqual(pressed(),["false","true","true"]);
   toggle.click();swatch("淡粉色").click();
   toggle.click();nodes["background-mode"].click();swatch("纯白色").click();
   assert.equal(view.style.background,"#ffffff");
@@ -4062,10 +4072,9 @@ test("background presets, custom colors and the three display toggles persist in
   toggle.click();
   for(const button of controls) {
     button.click();
-    assert.equal(button.getAttribute("aria-pressed"),"false");
     assert.equal(nodes["paper-menu"].hidden,false);
   }
-  assert.equal(view.dataset.grid,"off");
+  assert.deepEqual(pressed(),["true","false","false"]);
   nodes["paper-input"].input("#283145");
   assert.equal(view.dataset.backdrop,"dark");
   assert.equal(data.get("foldatlas-background-color"),"#ffffff");
@@ -4073,15 +4082,19 @@ test("background presets, custom colors and the three display toggles persist in
   assert.equal(camera.points,points);assert.equal(camera.masks,masks);
   assert.equal(camera.model,model);assert.equal(camera.zoom,zoom);
   const again=studio(storage,.025);
-  assert.deepEqual(again.camera.display,{grid:false,nodes:false,shadows:false,dark:true});
+  assert.equal(again.camera.showIds,true);
+  assert.deepEqual(again.camera.display,{nodes:false,shadows:false,dark:true});
   assert.equal(again.camera.paper.hex,"#f5c3d2");
   assert.equal(again.canvas.parentElement.style.background,"#283145");
   again.nodes["show-nodes"].click();again.nodes.model.change("miura");again.nodes.reset.click();
-  assert.deepEqual(again.camera.display,{grid:false,nodes:true,shadows:false,dark:true});
+  assert.equal(again.camera.showIds,true);
+  assert.deepEqual(again.camera.display,{nodes:true,shadows:false,dark:true});
   toggle.click();swatch("默认").click();
   assert.equal(view.style.background,"");assert.equal(view.dataset.backdrop,"default");
-  assert.equal(view.dataset.grid,"off");
-  assert.equal(studio(storage).canvas.parentElement.style.background,"");
+  controls[0].click();
+  const reloaded=studio(storage);
+  assert.equal(reloaded.camera.showIds,false);
+  assert.equal(reloaded.canvas.parentElement.style.background,"");
 });
 
 test("hidden markers leave node picking, numbering and the angle control active",()=>{
@@ -4133,7 +4146,7 @@ test("switching off cast shadows skips the floor and panel masks, retaining ligh
   assert.equal(camera.topology.loops.length,1);
 });
 
-test("draft grid and markers can be hidden without changing the drawn sheet",()=>{
+test("the editor retains its coordinate grid when point markers are hidden",()=>{
   const {nodes,editor,canvas}=studio(), ctx=canvas.getContext("2d");
   nodes["edit-pattern"].click();editor.action("square");
   const draft=editor.draft, graph=editor.mesh;
@@ -4141,9 +4154,9 @@ test("draft grid and markers can be hidden without changing the drawn sheet",()=
   ctx.stroke=()=>{if(ctx.strokeStyle==="#cdd7c9") grid++;};
   ctx.arc=()=>dots++;
   editor.draw();assert.ok(grid && dots);
-  grid=dots=0;nodes["show-grid"].click();assert.equal(grid,0);assert.ok(dots);
-  dots=0;nodes["show-nodes"].click();assert.equal(dots,0);
-  nodes["show-grid"].click();assert.ok(grid);assert.equal(dots,0);
+  assert.equal(nodes["show-ids"].hidden,true);
+  grid=dots=0;nodes["show-nodes"].click();
+  assert.ok(grid);assert.equal(dots,0);
   assert.equal(editor.draft,draft);assert.equal(editor.mesh,graph);
 });
 

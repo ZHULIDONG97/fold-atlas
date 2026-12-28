@@ -694,7 +694,7 @@ class FoldView {
   constructor(canvas) {
     this.canvas=canvas;
     this.paper=sagePaper;
-    this.display={grid:true,nodes:true,shadows:true,dark:false};
+    this.display={nodes:true,shadows:true,dark:false};
     this.guides=["","-2"].map(suffix=>({
       layer:document.getElementById("drag-guide"+suffix),
       line:document.getElementById("drag-line"+suffix),

@@ -304,13 +304,12 @@ class PatternEditor {
       form.style.top=Math.max(6,Math.min(h-form.offsetHeight-6,above>=6?above:y+12))+"px";
     }
     const step=this.tickStep(scale),gap=scale*step/4;
-    const {grid,nodes,dark}=this.display;
-    if (grid) {
-      ctx.beginPath();
-      for (let x=cx%gap;x<w;x+=gap) {ctx.moveTo(x,0);ctx.lineTo(x,h);}
-      for (let y=cy%gap;y<h;y+=gap) {ctx.moveTo(0,y);ctx.lineTo(w,y);}
-      ctx.lineWidth=.65;ctx.strokeStyle=dark?"#ebf5f033":"#cdd7c9";ctx.stroke();
-    }
+    const {nodes,dark}=this.display;
+    // This drawing grid uses the same spacing as the snap targets.
+    ctx.beginPath();
+    for (let x=cx%gap;x<w;x+=gap) {ctx.moveTo(x,0);ctx.lineTo(x,h);}
+    for (let y=cy%gap;y<h;y+=gap) {ctx.moveTo(0,y);ctx.lineTo(w,y);}
+    ctx.lineWidth=.65;ctx.strokeStyle=dark?"#ebf5f033":"#cdd7c9";ctx.stroke();
     const {outline,closed,creases}=this.draft;
     if (outline.length) {
       ctx.beginPath();outline.forEach((p,i)=>i?ctx.lineTo(...screen(p)):ctx.moveTo(...screen(p)));

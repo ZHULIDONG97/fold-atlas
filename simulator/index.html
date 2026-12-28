@@ -4,13 +4,13 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f3f5eb">
   <title>Rigid Origami Simulator · Fold Atlas</title>
-  <link rel="stylesheet" href="studio.css?v=ef32633a0c">
+  <link rel="stylesheet" href="studio.css?v=0c340d2ead">
   <script defer src="models.js"></script><script defer src="cloth.js?v=633b8ba989"></script><script defer src="solver.js?v=4d6a051551"></script>
   <script defer src="hinge.js?v=7d1d198279"></script><script defer src="drive.js?v=b41aef2a76"></script>
   <script defer src="compatibility.js?v=ed06a81571"></script><script defer src="compatibility-ui.js?v=925e5da1fc"></script>
   <script defer src="contact.js?v=1107aa3864"></script>
-  <script defer src="view.js?v=ef0b51d84c"></script><script defer src="pattern.js?v=2e7da7ffe1"></script>
-  <script defer src="examples.js?v=cb5032c51c"></script><script defer src="editor.js?v=a8209be8c0"></script><script defer src="studio.js?v=13d289d943"></script>
+  <script defer src="view.js?v=127a7e40b1"></script><script defer src="pattern.js?v=2e7da7ffe1"></script>
+  <script defer src="examples.js?v=cb5032c51c"></script><script defer src="editor.js?v=81d0f93a99"></script><script defer src="studio.js?v=590f3d8197"></script>
 </head>
 <body>
 <main class="viewport" aria-label="实时折纸">
@@ -72,16 +72,12 @@
             <input type="color" id="paper-input" value="#bacead" aria-label="自定义颜色">
           </label>
           <div id="display-options">
-            <button type="button" id="show-grid" aria-pressed="true">
-              <svg viewBox="0 0 20 20" aria-hidden="true">
-                <g fill="currentColor" stroke="none">
-                  <circle cx="4" cy="4" r="1.4"/><circle cx="10" cy="4" r="1.4"/><circle cx="16" cy="4" r="1.4"/>
-                  <circle cx="4" cy="10" r="1.4"/><circle cx="10" cy="10" r="1.4"/><circle cx="16" cy="10" r="1.4"/>
-                  <circle cx="4" cy="16" r="1.4"/><circle cx="10" cy="16" r="1.4"/><circle cx="16" cy="16" r="1.4"/>
-                </g>
-                <path class="off-slash" d="M2 2l16 16"/>
+            <button id="show-ids" type="button" aria-pressed="false" aria-label="显示节点和面板编号" title="显示节点和面板编号">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <text x="12" y="18" text-anchor="middle">P3</text>
+                <path class="id-slash" d="M3 3l18 18"/>
               </svg>
-              <span>格点</span>
+              <span>编号</span>
             </button>
             <button type="button" id="show-nodes" aria-pressed="true">
               <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -102,12 +98,6 @@
           </div>
         </div>
       </div>
-      <button id="show-ids" type="button" aria-pressed="false" aria-label="显示节点和面板编号" title="显示节点和面板编号">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <text x="12" y="18" text-anchor="middle">P3</text>
-          <path class="id-slash" d="M3 3l18 18"/>
-        </svg>
-      </button>
       <button id="undo" type="button" disabled aria-label="撤销上一步折叠" title="撤销上一步折叠 (Ctrl+Z / ⌘Z)" aria-keyshortcuts="Control+Z Meta+Z">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 4-5 5 5 5M4 9h10.5a5.5 5.5 0 0 1 0 11H10"/></svg>
       </button>

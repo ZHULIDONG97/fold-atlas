@@ -237,8 +237,15 @@ const appearance=(()=>{
   function save(key,value) {
     try {localStorage.setItem("foldatlas-"+key,value);} catch { /* Session only. */ }
   }
+  camera.showIds=read("show-ids")==="on";
+  idToggle.addEventListener("click",()=>{
+    camera.showIds=!camera.showIds;
+    camera.inspected=null;
+    save("show-ids",camera.showIds?"on":"off");
+    labelIds();
+    camera.draw();
+  });
   const controls=[
-    ["grid","格点","Grid","背景格点","Background grid"],
     ["nodes","节点","Nodes","节点标记","Node markers"],
     ["shadows","阴影","Shadows","投射阴影","Cast shadows"]
   ].map(([name,zh,en,detailZh,detailEn])=>{
@@ -246,14 +253,13 @@ const appearance=(()=>{
     function set(on) {
       display[name]=on;
       button.setAttribute("aria-pressed",String(on));
-      if (name==="grid") viewport.dataset.grid=on?"on":"off";
     }
     set(read(key)!=="off");
     button.addEventListener("click",()=>{
       set(!display[name]);
       save(key,display[name]?"on":"off");
       if (name==="nodes" && hintKind==="idle") showHint();
-      if (name!=="grid" || editor.active) camera.draw();
+      camera.draw();
     });
     return {button,zh,en,detailZh,detailEn};
   });
@@ -714,6 +720,7 @@ function syncResearch(saveEntry=false) {
 }
 function labelIds() {
   const shown=!!camera.showIds, en=language==="en";
+  idToggle.querySelector("span").textContent=en?"IDs":"编号";
   idToggle.setAttribute("aria-pressed",String(shown));
   idToggle.title=en ? (shown?"Hide":"Show")+" node and panel numbers" : (shown?"隐藏":"显示")+"节点和面板编号";
   idToggle.setAttribute("aria-label",idToggle.title);
@@ -1590,12 +1597,6 @@ researchInfo.addEventListener("click",()=>{
   describeRank();
   researchInfo.setAttribute("aria-expanded",String(!researchNotes.hidden));
   if(drive.selected) camera.draw();
-});
-idToggle.addEventListener("click",()=>{
-  camera.showIds=!camera.showIds;
-  camera.inspected=null;
-  labelIds();
-  camera.draw();
 });
 contactToggle.addEventListener("click",()=>setContact(!usesContact()));
 editButton.addEventListener("click",openEditor);
