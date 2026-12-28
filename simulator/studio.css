@@ -98,6 +98,14 @@ button:is([aria-expanded=true],[aria-checked=true],[aria-pressed=true]){
 #display-options .off-slash{stroke-width:2;filter:drop-shadow(-1px 1px #fcfdf8)}
 #display-options button[aria-pressed=true] .off-slash{display:none}
 #display-options button[aria-pressed=false]{color:#53695d}
+.viewport.drafting :is(#show-mv,#show-angles,#show-sides,#fold-key){display:none}
+#fold-key,#fold-key div,#fold-key span{display:flex;align-items:center;justify-content:center;gap:10px}
+#fold-key{padding:9px 0 2px;gap:15px;font-size:11px;color:#40564c}
+#fold-key span{gap:4px;white-space:nowrap}
+#fold-key span::before{content:"";width:15px;border-top:2px dashed #cf3946}
+#fold-key #valley-key::before{border-color:#2168c5}
+#sides-key span::before{width:12px;height:10px;border:1px solid #203d3238;border-radius:2px;background:var(--front)}
+#sides-key #back-key::before{background:var(--back)}
 #paper-swatches{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px}
 #paper-swatches button{position:relative;width:100%;height:58px;display:flex;flex-direction:column;align-items:center;
   justify-content:center;gap:5px;font-size:12px;line-height:1.2;white-space:nowrap;border-radius:6px}

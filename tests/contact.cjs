@@ -9,8 +9,8 @@ const read = file => readFileSync(join(__dirname,"../simulator",file),"utf8");
 const files = [...read("index.html").matchAll(/<script defer src="([^"?]+)(?:\?[^"]*)?"/g)]
   .map(m => m[1]);
 const scripts = files.filter(file=>file!=="studio.js").map(read).join("\n");
-const {FoldContact, FoldSolver:S, CreasePattern:C, FOLD_MODELS:models} =
-  new Function(scripts+"\nreturn {FoldContact,FoldSolver,CreasePattern,FOLD_MODELS}")();
+const {FoldContact, FoldSolver:S, FoldHinges:H, CreasePattern:C, FOLD_MODELS:models} =
+  new Function(scripts+"\nreturn {FoldContact,FoldSolver,FoldHinges,CreasePattern,FOLD_MODELS}")();
 
 function finish(it) {
   let state;
@@ -256,7 +256,7 @@ function studio(storage,clockStep=15,hash="") {
         for(const f of listeners[type]||[]) {f(e);if(e.stopped) break;}
       },
       clientWidth:1440,clientHeight:900,getBoundingClientRect:()=>({left:0,top:0}),
-      dataset:{},style:{},elements:{x:{},y:{}},parentElement:{dataset:{},style:{},classList:{add:noop,remove:noop}},
+      dataset:{},style:{setProperty(k,v){this[k]=v;}},elements:{x:{},y:{}},parentElement:{dataset:{},style:{},classList:{add:noop,remove:noop}},
       children:[],appendChild(child) {this.children.push(child);},
       focus:noop,select:noop,setPointerCapture:noop,releasePointerCapture:noop,hasPointerCapture:()=>true,
       getContext:()=>ctx,querySelector:()=>label,querySelectorAll:()=>[],toggleAttribute:noop,
@@ -2278,6 +2278,41 @@ function enterAfterDrag(app,drag) {
   assert.equal(meter.details.cutoff,1e-5);
   return {old,pose};
 }
+
+test("research entry resolves small and deep ordinary checker drags without losing the pose",()=>{
+  for (const [id,dx,dy,steps] of [[133,0,6,1],[154,-35,140,28],[158,-35,140,28],[135,0,220,44]]) {
+    const app=studio(undefined,.025), {nodes,camera,canvas}=app;
+    canvas.clientWidth=1280;canvas.clientHeight=720;
+    nodes.model.change("checker");
+    const initial=camera.points, model=camera.model;
+    const [x,y]=camera.projected[id-1];
+    const {pose}=enterAfterDrag(app,()=>{
+      canvas.pointer("pointerdown",x,y);
+      assert.equal(camera.selected,id);
+      for (let i=1;i<=steps;i++) {
+        canvas.pointer("pointermove",x+dx*i/steps,y+dy*i/steps);
+        if (app.frames.size) app.tick();
+      }
+      canvas.pointer("pointerup",x+dx,y+dy);
+      settleEntry(app);
+      assert.notEqual(camera.points,initial);
+    });
+    assert.notEqual(camera.points,pose);
+    assert.equal(camera.model,model);
+    assert.equal(nodes.hint.dataset.error,undefined);
+    assert.equal(nodes["second-order"].disabled,false);
+    for (const j of model.faces[model.fixedFace-1]) assert.deepEqual(camera.points[j-1],pose[j-1]);
+    const distance=(a,b)=>Math.hypot(...a.flatMap((p,j)=>p.map((t,k)=>t-b[j][k])));
+    assert.ok(distance(camera.points,pose)<.45*distance(initial,pose),"P"+id);
+    // A full grid interval here is .25. Reject a different folded branch
+    // that passes the length checks by moving an end across a whole cell.
+    assert.ok(camera.points.every((p,j)=>distance([p],[pose[j]])<.125),"P"+id);
+    assert.ok(S.edgeError(model,camera.points)<1e-4);
+    nodes.undo.click();
+    assert.ok(nodes["research-panel"].hidden);
+    assert.deepEqual(camera.points,pose);
+  }
+});
 
 test("near-flat Miura and square twist fold and undo with contact off",()=>{
   const app=studio(), {nodes,camera}=app;
@@ -4331,13 +4366,13 @@ test("choosing a color or dismissing the palette leaves the active crease select
 test("P3 is the first appearance switch and the simulator has no dotted backdrop",()=>{
   const html=read("index.html");
   const row=html.match(/<div id="display-options">([\s\S]*?)<\/div>/)[1];
-  assert.deepEqual([...row.matchAll(/id="(show-[^"]+)"/g)].map(m=>m[1]),["show-ids","show-nodes","show-shadows"]);
+  assert.deepEqual([...row.matchAll(/id="(show-[^"]+)"/g)].map(m=>m[1]),["show-ids","show-nodes","show-shadows","show-mv","show-angles","show-sides"]);
   assert.equal(html.match(/id="show-ids"/g).length,1);
   assert.doesNotMatch(html+read("studio.js"),/show-grid|背景格点/);
   assert.doesNotMatch(read("studio.css"),/--dot:|data-grid=|\.viewport::before/);
 });
 
-test("background presets, custom colors and the three display toggles persist independently",()=>{
+test("background presets, custom colors and display toggles persist independently",()=>{
   const data=new Map([["foldatlas-background-color","bad value"]]);
   const storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
   const {nodes,camera,canvas}=studio(storage,.025), view=canvas.parentElement;
@@ -4365,12 +4400,12 @@ test("background presets, custom colors and the three display toggles persist in
   assert.equal(camera.model,model);assert.equal(camera.zoom,zoom);
   const again=studio(storage,.025);
   assert.equal(again.camera.showIds,true);
-  assert.deepEqual(again.camera.display,{nodes:false,shadows:false,dark:true});
+  assert.deepEqual(again.camera.display,{nodes:false,shadows:false,dark:true,mv:false,angles:false,sides:false});
   assert.equal(again.camera.paper.hex,"#f5c3d2");
   assert.equal(again.canvas.parentElement.style.background,"#283145");
   again.nodes["show-nodes"].click();again.nodes.model.change("miura");again.nodes.reset.click();
   assert.equal(again.camera.showIds,true);
-  assert.deepEqual(again.camera.display,{nodes:true,shadows:false,dark:true});
+  assert.deepEqual(again.camera.display,{nodes:true,shadows:false,dark:true,mv:false,angles:false,sides:false});
   toggle.click();swatch("浅绿渐变").click();
   assert.equal(view.style.background,"");assert.equal(view.dataset.backdrop,"gradient");
   controls[0].click();
@@ -4426,6 +4461,158 @@ test("switching off cast shadows skips the floor and panel masks, retaining ligh
   assert.equal(camera.maskPoints,null);assert.equal(camera.topology,null);
   button.click();assert.equal(camera.maskPoints,camera.points);
   assert.equal(camera.topology.loops.length,1);
+});
+
+test("crease and side switches are opt-in, bilingual and independent of the simulation",()=>{
+  const data=new Map(), storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const {nodes,camera}=studio(storage),{points,model,visible,zoom,masks}=camera;
+  const buttons=["mv","angles","sides"].map(id=>nodes["show-"+id]);
+  const states=()=>buttons.map(b=>b.getAttribute("aria-pressed"));
+  assert.deepEqual(states(),["false","false","false"]);
+  assert.equal(nodes["fold-key"].hidden,true);assert.ok(!camera.folds);
+  nodes["paper-toggle"].click();
+  buttons[1].click();
+  assert.equal(nodes["fold-key"].hidden,true);
+  buttons[0].click();buttons[2].click();
+  assert.deepEqual(states(),["true","true","true"]);
+  assert.ok(!nodes["paper-menu"].hidden && !nodes["fold-key"].hidden);
+  assert.equal(nodes["mv-key"].hidden,false);assert.equal(nodes["sides-key"].hidden,false);
+  assert.equal(camera.points,points);assert.equal(camera.model,model);
+  assert.equal(camera.zoom,zoom);assert.deepEqual(camera.visible,visible);assert.equal(camera.masks,masks);
+  assert.ok(nodes.undo.disabled);
+  nodes.language.click();
+  assert.deepEqual(buttons.map(b=>b.querySelector("span").textContent),["M / V","Angles","Sides"]);
+  assert.equal(nodes["back-key"].textContent,"Back");
+  buttons[0].click();
+  assert.ok(nodes["mv-key"].hidden && !nodes["sides-key"].hidden);
+  const next=studio(storage);
+  assert.deepEqual(next.camera.display,{nodes:true,shadows:true,dark:false,mv:false,angles:true,sides:true});
+  next.nodes["show-angles"].click();
+  assert.ok(!next.camera.folds);
+  assert.ok(next.camera.display.sides);
+});
+
+test("display angles match the signed Rodrigues readouts, including cropped meshes and concave faces",()=>{
+  const {camera,nodes,activateModel}=studio();
+  nodes["show-mv"].click();nodes["show-angles"].click();
+  const concave=C.build({outline:[[0,0],[3,0],[3,1],[1,1],[1,3],[0,3]],creases:[[[0,0],[1,1]]]});
+  for(const source of [...Object.values(models),foldedChecker("checker-contact"),foldedChecker("checker-tight"),concave]) {
+    activateModel(source);
+    const m=camera.model,edges=[...camera.folds.edges];
+    const real=H.list(m).filter(e=>m.assignments?.[e.id-1]!=="F");
+    assert.equal(edges.length,real.length);
+    for(const e of edges) {
+      const h=H.prepare(m,e),angle=h.measure(m.initialBeta);
+      assert.ok(Math.abs(angle-e.angle)<1e-9,angle+" vs "+e.angle);
+    }
+    const values=edges.map(e=>e.angle);
+    camera.yaw+=.75;camera.pitch=-camera.pitch;camera.draw();
+    assert.deepEqual([...camera.folds.edges].map(e=>e.angle),values);
+    if(source===models.crane || source===models.checker) assert.ok(values.every(x=>x===0));
+  }
+});
+
+test("M/V replaces crease strokes with aligned dashes while leaving boundaries and real zero folds solid",()=>{
+  const {nodes,camera,canvas}=studio();
+  nodes.model.change("waterbomb");
+  const ctx=canvas.getContext("2d"),strokes=[];
+  let dash=[],start,segments;
+  ctx.setLineDash=d=>{dash=d;};
+  ctx.beginPath=()=>{segments=[];};
+  ctx.moveTo=(x,y)=>{start=[x,y];};
+  ctx.lineTo=(x,y)=>{if(start) segments.push([...start,x,y]);start=[x,y];};
+  ctx.stroke=()=>{strokes.push({color:ctx.strokeStyle,width:ctx.lineWidth,dash,segments,offset:ctx.lineDashOffset});};
+  const red="#cf3946",blue="#2168c5";
+  nodes["show-mv"].click();
+  const folds=strokes.filter(s=>s.dash.length);
+  assert.equal(folds.filter(s=>s.color===red).length,4);
+  assert.equal(folds.filter(s=>s.color===blue).length,8);
+  assert.equal(new Set(folds.map(s=>JSON.stringify(s.segments))).size,6);
+  assert.ok(folds.every(s=>s.dash[0]>0 && s.dash[1]>0 && s.offset===0));
+  assert.ok(!strokes.some(s=>s.width===1.15 && s.color==="#496a58"));
+  assert.equal(strokes.filter(s=>s.width===2.1 && !s.dash.length).length,6);
+  assert.deepEqual(dash,[]);
+  strokes.length=0;nodes["show-mv"].click();
+  assert.ok(!strokes.some(s=>s.dash.length));
+  assert.ok(strokes.some(s=>s.width===1.15 && s.color==="#496a58"));
+  nodes.model.change("crane");strokes.length=0;nodes["show-mv"].click();
+  assert.ok(!strokes.some(s=>s.dash.length));
+  assert.equal(camera.folds.edges.size,39);
+});
+
+test("live annotations follow the approached endpoint and change sign beyond it without changing controls",()=>{
+  for(const sign of [-1,1]) {
+    const {drive:d,nodes,camera,select,aim,settle,canvas}=driveStudio();
+    const ctx=canvas.getContext("2d"),labels=[],colors=[];
+    ctx.fillText=t=>labels.push(t);ctx.stroke=()=>colors.push(ctx.strokeStyle);
+    select(0);
+    const h=d.selected;
+    nodes["show-angles"].click();nodes["show-mv"].click();nodes["show-sides"].click();
+    const check=expected=>{
+      labels.length=colors.length=0;camera.draw();
+      const edge=[...camera.folds.edges].find(e=>e.id===h.id);
+      angleNear(edge.angle,expected);
+      assert.ok(labels.includes(expected+"°"),labels);
+      assert.ok(colors.includes("#08745e"));
+    };
+    aim(sign*175);check(sign*175);
+    d.nudge(sign);settle();check(sign*180);
+    nodes["show-angles"].click();nodes["show-mv"].click();
+    nodes["show-angles"].click();nodes["show-mv"].click();check(sign*180);
+    d.nudge(sign);settle();check(-sign*175);
+    d.toggleLock();settle();colors.length=0;camera.draw();
+    assert.ok(colors.includes("#000000"));
+    assert.equal(d.selected.id,h.id);
+  }
+});
+
+test("paper sides use the material normal, keep shadow masks, and preserve the selected front",()=>{
+  const {nodes,camera}=studio(),fills=recordFills(camera);
+  nodes.model.change("checker");
+  const sample=()=>{fills.length=0;camera.draw();return fills[0].fill;};
+  const front=sample(),pose=camera.points,masks=camera.masks;
+  nodes["show-sides"].click();assert.equal(sample(),front);
+  camera.pitch=-camera.pitch;
+  const reverse=sample();assert.notEqual(reverse,front);
+  nodes["show-sides"].click();
+  const originalBack=sample();assert.notEqual(originalBack,reverse);
+  nodes["show-sides"].click();assert.equal(sample(),reverse);
+  nodes["paper-input"].input("#a9c5d9");assert.notEqual(sample(),reverse);
+  assert.equal(camera.paper.hex,"#a9c5d9");
+  assert.equal(nodes["front-key"].style["--front"],"#a9c5d9");
+  assert.equal(nodes["back-key"].style["--back"],camera.twoSidedPaper.back.hex);
+  assert.notEqual(camera.paper.hex,camera.twoSidedPaper.back.hex);
+  assert.equal(camera.points,pose);assert.equal(camera.masks,masks);
+});
+
+test("dense angle labels leave space for IDs and reveal a skipped crease on hover in ordinary mode",()=>{
+  const {nodes,camera,canvas}=studio(),ctx=canvas.getContext("2d");
+  canvas.clientWidth=1280;canvas.clientHeight=720;
+  const labels=[],highlights=[];
+  ctx.fillText=(t,x,y)=>labels.push({t,x,y});
+  ctx.roundRect=(x,y,w,h)=>highlights.push([x+w/2,y+h/2]);
+  nodes.model.change("checker");labels.length=0;
+  nodes["show-angles"].click();
+  const zero=labels.filter(l=>l.t==="0°");
+  assert.ok(zero.length>0 && zero.length<camera.folds.edges.size/2);
+  const before=camera.points;
+  for (const e of camera.folds.edges) {
+    const a=camera.projected[e.a-1],b=camera.projected[e.b-1];
+    const x=(a[0]+b[0])/2,y=(a[1]+b[1])/2;
+    if (camera.pick(x,y) || zero.some(p=>Math.hypot(x-p.x,y-p.y)<10)) continue;
+    labels.length=0;canvas.pointer("pointermove",x,y);
+    assert.equal(camera.hoveredFold?.id,e.id);
+    // Beside a support, a leader may offset the label from its anchor.
+    assert.equal(highlights.length,1);
+    const [u,v]=highlights[0];
+    assert.ok(Math.hypot(u-x,v-y)<24);
+    assert.ok(labels.some(p=>p.t==="0°" && p.x===u && p.y===v));
+    break;
+  }
+  assert.ok(camera.hoveredFold);canvas.pointer("pointerleave",0,0);assert.ok(!camera.hoveredFold);
+  labels.length=0;nodes["show-ids"].click();
+  for (const re of [/^P\d/,/^F\d/,/°$/]) assert.ok(labels.some(l=>re.test(l.t)));
+  assert.equal(camera.points,before);assert.ok(nodes.undo.disabled);
 });
 
 test("the editor retains its coordinate grid when point markers are hidden",()=>{

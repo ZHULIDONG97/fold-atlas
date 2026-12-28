@@ -243,24 +243,36 @@ const appearance=(()=>{
     labelIds();
     camera.draw();
   });
+  const legend=get("fold-key");
+  function showKey() {
+    legend.hidden=!display.mv && !display.sides;
+    get("mv-key").hidden=!display.mv;
+    get("sides-key").hidden=!display.sides;
+  }
   const controls=[
-    ["nodes","节点","Nodes","节点标记","Node markers"],
-    ["shadows","阴影","Shadows","投射阴影","Cast shadows"]
-  ].map(([name,zh,en,detailZh,detailEn])=>{
+    ["nodes","节点","Nodes","节点标记","Node markers",true],
+    ["shadows","阴影","Shadows","投射阴影","Cast shadows",true],
+    ["mv","山谷折","M / V","当前折角 · 红虚线为山折，蓝虚线为谷折，平折保持中性色","Red dashes for mountains, blue for valleys. Flat creases stay neutral."],
+    ["angles","折角值","Angles","显示当前折角，山折为负，谷折为正","Signed fold angles in degrees. Mountains are negative, valleys positive."],
+    ["sides","正反面","Sides","保留正面颜色，用另一种颜色标出反面","Keep the chosen front color and tint the back of the sheet."]
+  ].map(([name,zh,en,detailZh,detailEn,defaultOn=false])=>{
     const button=get("show-"+name), key="show-"+name;
     function set(on) {
       display[name]=on;
       button.setAttribute("aria-pressed",String(on));
     }
-    set(read(key)!=="off");
+    set(defaultOn ? read(key)!=="off" : read(key)==="on");
     button.addEventListener("click",()=>{
       set(!display[name]);
+      showKey();
       save(key,display[name]?"on":"off");
+      if (name==="angles") camera.hoveredFold=null;
       if (name==="nodes" && hintKind==="idle") showHint();
       camera.draw();
     });
     return {button,zh,en,detailZh,detailEn};
   });
+  showKey();
   const paper={
     id:"paper",key:"panel-color",zh:"面板颜色",en:"Panel color",
     colors:[
@@ -273,6 +285,11 @@ const appearance=(()=>{
     ],
     apply(hex) {
       camera.paper=paperMaterial(hex);
+      // Contrast cool stock with a warm reverse, and warm stock with a cool reverse.
+      const [red,green,blue]=colorChannels(hex);
+      camera.twoSidedPaper={...camera.paper,back:paperMaterial(blue>red || green>red ? "#efd1ab" : "#a9c5d9")};
+      get("front-key").style.setProperty("--front",hex);
+      get("back-key").style.setProperty("--back",camera.twoSidedPaper.back.hex);
       editor.paperFill=camera.paper.draft;
     }
   };
@@ -337,6 +354,10 @@ const appearance=(()=>{
     const en=language==="en", label=en?"Appearance":"外观设置";
     get("paper-label").textContent=toggle.title=label;
     toggle.setAttribute("aria-label",label);
+    get("mountain-key").textContent=en?"M":"山折";
+    get("valley-key").textContent=en?"V":"谷折";
+    get("front-key").textContent=en?"Front":"正面";
+    get("back-key").textContent=en?"Back":"反面";
     for (const c of controls) {
       c.button.querySelector("span").textContent=c[language];
       c.button.title=en?c.detailEn:c.detailZh;
@@ -640,7 +661,7 @@ function syncResearch(saveEntry=false) {
   compatibility.close();
   compatibility.available(null);
   if(picking.size) {picking.clear();showHint();}
-  camera.panelPreview=camera.inspected=null;
+  camera.panelPreview=camera.inspected=camera.hoveredFold=null;
   closeEntry();
   clearSpectrum();
   researchToggle.hidden=!model;
@@ -1365,7 +1386,7 @@ function setTarget(x,y,secondary=false) {
 }
 canvas.addEventListener("pointerdown",e=>{
   if(entry || drive.grip) return;
-  camera.inspected=null;
+  camera.inspected=camera.hoveredFold=null;
   if(gesture?.released) finish();
   const touch=e.pointerType==="touch";
   if(e.button!==0 || (gesture && !(touch && touchPoints.size))) return;
@@ -1436,7 +1457,11 @@ canvas.addEventListener("pointermove",e=>{
     const {node,edge}=pickHandle(x,y,e.pointerType==="touch");
     const cursor=edge?"crease":fixedNodes.includes(node)?"fixed":node?"node":"";
     const inspected=camera.showIds ? camera.pickPanel(x,y) : null;
-    if(node===camera.hovered && drive.hovered===edge && camera.inspected===inspected && canvas.dataset.cursor===cursor) return;
+    const fold=!camera.drive && camera.display.angles && !onMarker(node,null,x,y,false) ?
+      camera.pickCrease(camera.folds.edges,x,y) : null;
+    if(node===camera.hovered && drive.hovered===edge && camera.inspected===inspected &&
+        camera.hoveredFold===fold && canvas.dataset.cursor===cursor) return;
+    camera.hoveredFold=fold;
     camera.inspected=inspected;
     camera.hovered=node;drive.hovered=edge;canvas.dataset.cursor=cursor;
     camera.draw();return;
@@ -1504,9 +1529,9 @@ for(const type of ["pointercancel","lostpointercapture"]) {
 }
 window.addEventListener("blur",()=>{drive.endTurn();if(drive.command) drive.stop();if (!editor.active) finish();});
 canvas.addEventListener("pointerleave",()=>{
-  if(!gesture && (camera.hovered || drive.hovered || camera.panelPreview || camera.inspected)) {
+  if(!gesture && (camera.hovered || drive.hovered || camera.panelPreview || camera.inspected || camera.hoveredFold)) {
     camera.panelPreview=null;
-    camera.hovered=drive.hovered=camera.inspected=null;
+    camera.hovered=drive.hovered=camera.inspected=camera.hoveredFold=null;
     delete canvas.dataset.cursor;camera.draw();
   }
 });

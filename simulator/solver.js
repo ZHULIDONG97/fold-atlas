@@ -1378,6 +1378,131 @@ const FoldSolver = (() => {
     return {beta:start,limited:true,rejected:true,iterations,reason:"角度校正未收敛"};
   }
 
+  // Fixed vertices have no component. They may border several parts,
+  // but a trial must never join two independently moving components.
+  function inMovingPart(rows,part,ids) {
+    if (!rows.parts) return true;
+    return ids.some(j=>rows.parts[j]===part) &&
+      ids.every(j=>!rows.parts[j] || rows.parts[j]===part);
+  }
+
+  // Four right sectors force at least one opposite pair to be collinear:
+  // if two rays span a plane, the other two lie on its normal. Near the
+  // flat crossing the length Jacobian alone cannot decide which pair.
+  function crossingPairs(model,rows,part,points) {
+    const rest=model.vertices, corners=rest.map(()=>[]);
+    for (const face of model.faces || []) {
+      const n=face.length;
+      for (let k=0;k<n;k++) {
+        corners[face[k]-1].push([face[(k+1)%n]-1,face[(k+n-1)%n]-1]);
+      }
+    }
+    const rings=[], adjacent=rest.map(()=>[]);
+    for (let i=0;i<corners.length;i++) {
+      const fan=corners[i];
+      if (fan.length!==4) continue;
+      const next=new Map(fan), a=fan[0][0], b=next.get(a), c=next.get(b), d=next.get(c);
+      if (next.size!==4 || next.get(d)!==a || new Set([a,b,c,d]).size!==4) continue;
+      if (!inMovingPart(rows,part,[i,a,b,c,d])) continue;
+      const rays=[a,b,c,d].map(j=>difference(rest[j],rest[i]));
+      const lengths=rays.map(norm);
+      if (lengths.some(l=>!(l>0)) || rays.some((v,k)=>{
+        const t=(k+1)%4;
+        return Math.abs(dot(v,rays[t]))>1e-10*lengths[k]*lengths[t];
+      })) continue;
+      rings.push({i,ids:[a,b,c,d],lengths});
+      for (const [j,k] of fan) adjacent[j].push(k);
+    }
+    // Give opposite neighbours equal colours, adjacent ones different
+    // colours. The two global choices let nearby crossings agree even if
+    // round-off or ordinary-mode strain makes the local choices disagree.
+    const color=new Int8Array(rest.length).fill(-1);
+    for (const {ids:[root]} of rings) {
+      if (color[root]>=0) continue;
+      const queue=[root];color[root]=0;
+      for (const i of queue) for (const j of adjacent[i]) {
+        if (color[j]===color[i]) return [];
+        if (color[j]<0) {color[j]=1-color[i];queue.push(j);}
+      }
+    }
+    return rings.map(({i,ids,lengths})=>[0,1].map(side=>{
+      const k=color[ids[0]]===side?0:1;
+      const a=ids[k], b=ids[k+2], u=1/lengths[k], v=1/lengths[k+2];
+      const gap=norm(points[i].map((p,t)=>u*(points[a][t]-p)+v*(points[b][t]-p)));
+      return {vectors:[[a,i,u],[b,i,v]],gap};
+    }));
+  }
+
+  // A nearly flat diagonal between two triangles can be another weak
+  // direction. If their side lengths permit a parallelogram, try matching
+  // its diagonal midpoints in a separate candidate, never in the model.
+  function flatDiagonals(model,rows,part,points,tolerance) {
+    const rest=model.vertices, seen=new Map(), flat=[];
+    const length=(i,j)=>edgeLength(rest[i],rest[j]);
+    for (const face of model.faces) if (face.length===3) {
+      for (let k=0;k<3;k++) {
+        const a=face[k]-1, b=face[(k+1)%3]-1, c=face[(k+2)%3]-1;
+        const d=seen.get(b*rest.length+a);
+        if (d==null) {seen.set(a*rest.length+b,c);continue;}
+        if (!inMovingPart(rows,part,[a,b,c,d])) continue;
+        const L=length(a,b);
+        if (!(L>0) || Math.abs(length(a,c)-length(b,d))>1e-10*L ||
+            Math.abs(length(a,d)-length(b,c))>1e-10*L) continue;
+        const gap=norm(points[a].map((p,t)=>(p-points[c][t])+(points[b][t]-points[d][t])));
+        if (gap<tolerance*L) flat.push({vectors:[[a,c,1/L],[b,d,1/L]]});
+      }
+    }
+    return flat;
+  }
+
+  // Each private trial adds a few sums of material vectors in the same
+  // scaled coordinates, with the actual pinned origin and master basis.
+  function alignmentSystem(system,rows,pairs) {
+    const {model,unit}=system, base=model.origin || model.vertices;
+    const basis=masterRows(model);
+    const links=pairs.map(({vectors})=>{
+      const w=new Map(), offset=[0,0,0];
+      for (const [a,b,s] of vectors) {
+        for (let k=0;k<3;k++) offset[k]+=s*(base[a][k]-base[b][k]);
+        for (const j of [a,b]) {
+          const row=basis[j], weight=(j===a?s:-s)*unit;
+          row.index.forEach((m,k)=>w.set(m,(w.get(m)||0)+weight*row.coef[k]));
+        }
+      }
+      return {offset,w,index:[...w.keys()].filter(j=>Math.abs(w.get(j))>1e-14)};
+    });
+    const factor=symbolic(model,system.u,rows.count,links);
+    const trial={...system,factor,exact:false};
+    if (system.columns) {
+      const active=new Set(system.columns.map(j=>system.factor.order[j]));
+      trial.columns=[];
+      factor.order.forEach((m,j)=>{if (active.has(m)) trial.columns.push(j);});
+    }
+    for (const link of links) link.coef=link.index.map(j=>link.w.get(j));
+    return {trial,links};
+  }
+
+  // A soft alignment contributes w Aᵀr and w AᵀA. Every 3×3 block
+  // is a scalar times I. Keep length errors dominant in the trial.
+  function addAlignment(links,beta,gradient,hessian) {
+    for (const {index,coef,offset,slots} of links) {
+      let [x,y,z]=offset;
+      for (let j=0;j<index.length;j++) {
+        const k=3*index[j], w=coef[j];
+        x+=w*beta[k];y+=w*beta[k+1];z+=w*beta[k+2];
+      }
+      let slot=0;
+      for (let j=0;j<index.length;j++) {
+        const k=3*index[j], w=.05*coef[j];
+        gradient[k]+=w*x;gradient[k+1]+=w*y;gradient[k+2]+=w*z;
+        for (let t=0;t<=j;t++) {
+          const h=6*slots[slot++], f=w*coef[t];
+          hessian[h]+=f;hessian[h+3]+=f;hessian[h+5]+=f;
+        }
+      }
+    }
+  }
+
   // First-order internal mobility, excluding grips and unilateral contacts.
   // Share only the sparsity pattern and constant metric with the live solver.
   function mobilityMeter(model, rows, {live=false,fixedCreases=[]}={}) {
@@ -1592,20 +1717,92 @@ const FoldSolver = (() => {
         if (!accepted) return null;
         yield;
       }
+      return restorePose(start,part,beta,system.unit);
+    }
+
+    function restorePose(start,part,beta,unit) {
+      const factor=rows.factor;
       // Do not round-trip already accurate, disconnected parts through a
       // different unit. Preserve every inactive master displacement exactly.
-      if (!part.columns) return beta.map(x=>x*system.unit);
+      if (!part.columns) return beta.map(x=>x*unit);
       const next=start.slice();
       for (const col of part.columns) {
         const j=3*factor.order[col];
-        for (let k=0;k<3;k++) next[j+k]=beta[j+k]*system.unit;
+        for (let k=0;k<3;k++) next[j+k]=beta[j+k]*unit;
       }
       return next;
     }
 
-    // One geometry-only Newton solve at entry. Work on private iterates and
-    // verify the reconstructed vertices before publishing any component.
-    // The caller checks the actual contact sweep before replacing the pose.
+    function* alignPose(system,start,part,data,pairs) {
+      const {trial,links}=alignmentSystem(system,rows,pairs);
+      const ref=start.map(x=>x/system.unit), beta=ref.slice();
+      // Follow the nearby geometry first. Gradually remove the preference
+      // for the input pose, bounding trial steps in normalized coordinates.
+      let proximity=2*data.rms, damping=.05*data.rms;
+      for (let step=0;step<=128;step++) {
+        const {residual,gradient,hessian}=sparse.evaluate(trial,beta,ref,proximity);
+        if (!Number.isFinite(residual)) return null;
+        if (residual<=target*Math.sqrt(data.active)) {
+          const actual=restorePose(start,part,beta,system.unit);
+          if (resolvedLengths(part,actual)) return actual;
+        }
+        if (step===128) break;
+        addAlignment(links,beta,gradient,hessian);
+        let delta;
+        for (let retry=0;retry<16;retry++,damping*=4) {
+          const l=sparse.cholesky(hessian,damping,n,trial);
+          if (!l) continue;
+          const d=sparse.solve(l,gradient,trial);
+          if (dot(d,d)<=.25*.25) {delta=d;break;}
+        }
+        if (!delta) return null;
+        for (let i=0;i<n;i++) beta[i]+=delta[i];
+        proximity*=.5;
+        damping=Math.max(.001*target,damping*.5);
+        yield;
+      }
+      return null;
+    }
+
+    // Compare actual vertex motion, including dependent vertices. Penalize
+    // a large jump at a single corner even when the rest barely moves.
+    function* tryCrossings(start,pose,part,data) {
+      const options=crossingPairs(model,rows,part,pose);
+      if (!options.length) return null;
+      const choices=[0,1].map(k=>options.map(pair=>pair[k]));
+      const cost=set=>set.reduce((s,p)=>s+p.gap,0);
+      const preferred=cost(choices[0])<=cost(choices[1])?0:1;
+      // The norm of the two unit rays' sum is 2 sin(bend/2). Try
+      // retaining local bends above about 14 and 6 degrees as well as
+      // the two coherent assignments. These only seed the projection.
+      for (const limit of [.25,.1]) {
+        const local=options.map(pair=>pair[preferred].gap>limit && pair[1-preferred].gap<pair[preferred].gap
+          ? pair[1-preferred] : pair[preferred]);
+        if (choices.every(set=>set.some((p,i)=>p!==local[i]))) choices.push(local);
+        if (limit===.1 && local.some((p,i)=>p!==choices[preferred][i])) {
+          const extra=flatDiagonals(model,rows,part,pose,Math.sqrt(data.rms));
+          if (extra.length) choices.push(local.concat(extra));
+        }
+      }
+      const size=rows.parts ? rows.parts.filter(p=>p===part).length : pose.length;
+      let best=null, score=Infinity;
+      for (const pairs of choices) {
+        const trial=yield* alignPose(systems.get(part),start,part,data,pairs);
+        if (!trial) continue;
+        const next=coordinates(model,trial);
+        let sum=0, max=0;
+        for (let j=0;j<next.length;j++) {
+          const d=difference(next[j],pose[j]), d2=dot(d,d);
+          sum+=d2;max=Math.max(max,d2);
+        }
+        const motion=sum+Math.sqrt(size)*max;
+        if (motion<score) {best=trial;score=motion;}
+      }
+      return best;
+    }
+
+    // Keep entry trials private. Only the reconstructed geometry under the
+    // original constraints can be published. No trial rows enter the count.
     measure.refine = function* (start,points) {
       let beta=start, pose=points;
       for (const part of parts) {
@@ -1613,8 +1810,10 @@ const FoldSolver = (() => {
         if (!data || data.peak>invalidPeak) return null;
         if (data.rms<=target && data.peak<=resolved) continue;
         let accepted=false;
-        for (const [budget,exactAfter] of [[192,24],[384,0]]) {
-          const trial=yield* checkPose(beta,part,data,budget,exactAfter);
+        for (const attempt of [checkPose(beta,part,data,192,24),
+                               tryCrossings(beta,pose,part,data),
+                               checkPose(beta,part,data,384,0)]) {
+          const trial=yield* attempt;
           if (!trial) continue;
           const next=coordinates(model,trial), check=assemble(next,part);
           if (!check || check.rms>target || check.peak>resolved) continue;

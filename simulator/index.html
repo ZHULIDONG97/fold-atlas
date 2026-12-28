@@ -4,13 +4,13 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
   <title>Rigid Origami Simulator · Fold Atlas</title>
-  <link rel="stylesheet" href="studio.css?v=f1bf2b11af">
-  <script defer src="models.js"></script><script defer src="cloth.js?v=633b8ba989"></script><script defer src="solver.js?v=4d6a051551"></script>
-  <script defer src="hinge.js?v=7d1d198279"></script><script defer src="drive.js?v=56357dc9ad"></script>
+  <link rel="stylesheet" href="studio.css?v=6826401293">
+  <script defer src="models.js"></script><script defer src="cloth.js?v=633b8ba989"></script><script defer src="solver.js?v=fc2c49f144"></script>
+  <script defer src="hinge.js?v=2024e8242b"></script><script defer src="drive.js?v=1d029c5d9c"></script>
   <script defer src="compatibility.js?v=ed06a81571"></script><script defer src="compatibility-ui.js?v=925e5da1fc"></script>
   <script defer src="contact.js?v=1107aa3864"></script>
-  <script defer src="view.js?v=ea1d182f18"></script><script defer src="pattern.js?v=2e7da7ffe1"></script>
-  <script defer src="examples.js?v=cb5032c51c"></script><script defer src="editor.js?v=285deb9838"></script><script defer src="studio.js?v=6f3d3816fa"></script>
+  <script defer src="view.js?v=52196716e4"></script><script defer src="pattern.js?v=2e7da7ffe1"></script>
+  <script defer src="examples.js?v=cb5032c51c"></script><script defer src="editor.js?v=285deb9838"></script><script defer src="studio.js?v=d86167a77c"></script>
 </head>
 <body>
 <main class="viewport" aria-label="实时折纸">
@@ -95,6 +95,34 @@
               </svg>
               <span>阴影</span>
             </button>
+            <button type="button" id="show-mv" aria-pressed="false">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="m1.5 11 4-7L10 11" stroke="#cf3946" stroke-width="2"/>
+                <path d="m10 11 4 5 4.5-8" stroke="#2168c5" stroke-width="2"/>
+                <path class="off-slash" d="M2 2l16 16"/>
+              </svg>
+              <span>山谷折</span>
+            </button>
+            <button type="button" id="show-angles" aria-pressed="false">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M18 16H2L12 3M8 16a6 6 0 0 0-2.34-4.75"/>
+                <circle cx="15.5" cy="8" r="2"/>
+                <path class="off-slash" d="M2 2l16 16"/>
+              </svg>
+              <span>折角值</span>
+            </button>
+            <button type="button" id="show-sides" aria-pressed="false">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="m2 6 8-3v11l-8 3Z"/>
+                <path d="m10 3 8 3v11l-8-3Z" fill="currentColor" fill-opacity=".42"/>
+                <path class="off-slash" d="M2 2l16 16"/>
+              </svg>
+              <span>正反面</span>
+            </button>
+          </div>
+          <div id="fold-key" hidden>
+            <div id="mv-key"><span id="mountain-key">山折</span><span id="valley-key">谷折</span></div>
+            <div id="sides-key"><span id="front-key">正面</span><span id="back-key">反面</span></div>
           </div>
         </div>
       </div>

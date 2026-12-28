@@ -628,34 +628,8 @@ class FoldDrive {
     this.update();this.view.draw();
   }
 
-  // Test the closest point ON the segment, including interpolated depth.
-  // Never pick a buried hinge through an unrelated panel.
   pick(x,y,touch=false) {
-    let best=null,distance=touch?11:7,z=-Infinity;
-    for (const edge of this.edges) {
-      const a=this.view.projected[edge.a-1], b=this.view.projected[edge.b-1];
-      const dx=b[0]-a[0],dy=b[1]-a[1],len2=dx*dx+dy*dy;
-      if (len2<9) continue;
-      const t=((x-a[0])*dx+(y-a[1])*dy)/len2;
-      if (t<=0 || t>=1) continue;
-      const u=a[0]+t*dx,v=a[1]+t*dy,d=Math.hypot(u-x,v-y),w=a[2]+t*(b[2]-a[2]);
-      const tied=Math.abs(d-distance)<.01 && Math.abs(w-z)<1e-7;
-      if (tied && best?.id===this.previous?.id) continue;
-      if (d>distance || (Math.abs(d-distance)<.01 && w<=z && !(tied && edge.id===this.previous?.id))) continue;
-      if (this.hiddenAt(edge,[u,v,w])) continue;
-      distance=d;z=w;best=edge;
-    }
-    return best;
-  }
-  hiddenAt(edge,p) {
-    for (const f of this.faces) {
-      if (f.patch.owner===edge.left || f.patch.owner===edge.right ||
-          p[0]<f.left || p[0]>f.right || p[1]<f.top || p[1]>f.bottom) continue;
-      const poly=f.screen;
-      for (let j=2;j<poly.length;j++)
-        if (this.view.behindTriangle(p,poly[0],poly[j-1],poly[j])) return true;
-    }
-    return false;
+    return this.view.pickCrease(this.edges,x,y,touch,this.previous);
   }
   showAngle(angle) {
     const a=FoldHinges.principal(angle), value=this.format(a);
@@ -762,8 +736,7 @@ class FoldDrive {
     ctx.lineWidth=width;ctx.strokeStyle=color;ctx.stroke();
   }
 
-  renderCreases(ctx,faces) {
-    this.faces=faces;
+  renderCreases(ctx) {
     const {projected}=this.view;
     const mark=(edge,color,width)=>{
       const p=projected[edge.a-1],q=projected[edge.b-1];
@@ -772,7 +745,7 @@ class FoldDrive {
       const at=t=>p.map((v,i)=>v+t*(q[i]-v));
       let first=-1;
       for (let j=0;j<=count;j++) {
-        if (j<count && !this.hiddenAt(edge,at((j+.5)/count))) {
+        if (j<count && !this.view.hiddenAt(edge,at((j+.5)/count))) {
           if (first<0) first=j;
         } else if (first>=0) {
           const pts=[at(first/count).slice(0,2),at(j/count).slice(0,2)];

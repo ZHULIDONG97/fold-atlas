@@ -28,6 +28,22 @@ const FoldHinges = (() => {
     return [...edges.values()].filter(e=>e.left && e.right && e.left!==e.right);
   }
 
+  function degrees(sine,cosine,previous) {
+    const theta=Math.atan2(sine,cosine)*180/Math.PI;
+    if (Math.abs(theta)<1e-9) return 0;
+    if (180-Math.abs(theta)<1e-9) return (previous || theta)<0?-180:180;
+    return theta;
+  }
+
+  // Display the same signed dihedral without building a constraint or a
+  // master-coordinate Jacobian for every visible crease. Both face normals
+  // are oriented by the paper winding, independent of the camera.
+  function readAngle(edge,points,normals,previous=0) {
+    const h=sub(points[edge.b-1],points[edge.a-1]);
+    const l=normals[edge.left],r=normals[edge.right];
+    return degrees(dot(h,cross(l,r))/size(h),dot(l,r),previous);
+  }
+
   function prepare(model,edge) {
     const {a,b,left,right}=edge, rest=model.vertices, start=rest[a-1];
     const axis=sub(rest[b-1],start), length=size(axis);
@@ -85,10 +101,7 @@ const FoldHinges = (() => {
     function measure(beta,previous=0) {
       const {h,u,v,n}=frame(beta);
       // Read the true angle even when entering from a less accurate pose.
-      const theta=Math.atan2(dot(n,v)/size(h),dot(u,v)-dot(h,u)*dot(h,v)/dot(h,h))*180/Math.PI;
-      if (Math.abs(theta)<1e-9) return 0;
-      if (180-Math.abs(theta)<1e-9) return (previous || theta)<0?-180:180;
-      return theta;
+      return degrees(dot(n,v)/size(h),dot(u,v)-dot(h,u)*dot(h,v)/dot(h,h),previous);
     }
     function evaluate(beta,degrees,derivatives=true,normal=null) {
       const {h,u,v,n}=frame(beta), t=degrees*Math.PI/180;
@@ -407,5 +420,5 @@ const FoldHinges = (() => {
     }
     return {stopped};
   }
-  return {list,prepare,lock,advance,principal};
+  return {list,readAngle,prepare,lock,advance,principal};
 })();

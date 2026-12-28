@@ -92,6 +92,7 @@ const defaultMaterial=paperMaterial();
 function panelLighting(normal,highlighted,eye,mask,paper=defaultMaterial) {
   const [x,y,z]=normal, l=paperLight;
   const view=x*eye[0]+y*eye[1]+z*eye[2];
+  if (view<0 && paper.back) paper=paper.back;
   const incidence=(x*l.x+y*l.y+z*l.z)*Math.sign(view);
   const color=highlighted ? t=>blendPaper([158,111,55],[249,218,154],t) : paper.shade;
   const lightLines=!highlighted && paper.lightLines;
@@ -156,6 +157,77 @@ function sheetPatches(model) {
   });
 }
 
+// Preserve edge identity through the depth sorter. Each of the two adjacent
+// patches receives the same crease and the same dash origin, even after cuts.
+function creaseDisplay(model,patches) {
+  const key=(a,b)=>a<b?a+","+b:b+","+a;
+  const byPair=new Map(FoldHinges.list(model).map(e=>[key(e.a,e.b),e]));
+  const edges=new Set(), marks=[];
+  for (const patch of patches) {
+    const {ids,ink}=patch;
+    const folds=ids.map((id,i)=>{
+      if (ink && ink[i]!==creaseInk) return null;
+      const e=byPair.get(key(ids[(i+ids.length-1)%ids.length],id));
+      if (e) edges.add(e);
+      return e;
+    });
+    if (folds.some(Boolean)) marks.push({patch,plain:ink,folds,annotated:[]});
+  }
+  let pose,colored=false;
+  function clear() {
+    if (colored) for (const {patch,plain} of marks) patch.ink=plain;
+    colored=false;
+  }
+  function update(points,projected,drive,mv) {
+    const moved=pose!==points;
+    if (moved) {
+      pose=points;
+      const normals=[];
+      for (const {owner,ids} of patches) normals[owner]??=
+        panelNormal(points[ids[0]-1],points[ids[1]-1],points[ids[2]-1]);
+      for (const e of edges) {
+        const prior=drive?.locks.get(e.id)?.angle ?? drive?.endpoints.get(e.id) ?? drive?.readings.get(e.id) ?? e.angle;
+        e.angle=FoldHinges.readAngle(e,points,normals,prior);
+      }
+    }
+    if (!mv) {clear();return;}
+    if (moved || !colored) {
+      colored=true;
+      for (const {patch,folds,plain,annotated} of marks) {
+        for (let i=0;i<folds.length;i++) annotated[i]=folds[i]?.angle?folds[i]:plain?.[i] ?? creaseInk;
+        patch.ink=annotated;
+      }
+    }
+    for (const edge of edges) {
+      const a=edge.start=projected[edge.a-1],b=projected[edge.b-1];
+      edge.length=Math.hypot(b[0]-a[0],b[1]-a[1]);
+    }
+  }
+  return {edges,update,clear};
+}
+
+function strokeFolds(ctx,screen,ink,dense) {
+  let dashed=false;
+  for (let i=0,j=ink.length-1;i<ink.length;j=i++) {
+    const edge=ink[i];
+    if (!edge?.start || edge.length<.01) continue;
+    // Always trace from the same end. Otherwise reversed strokes from
+    // neighbouring faces would fill each other's gaps.
+    const distance=p=>Math.hypot(p[0]-edge.start[0],p[1]-edge.start[1]);
+    let a=screen[j],b=screen[i],offset=distance(a);
+    const end=distance(b);
+    if (offset>end) {offset=end;[a,b]=[b,a];}
+    const unit=Math.min(dense?4:6,edge.length/4);
+    ctx.setLineDash([unit,unit*.65]);
+    ctx.lineDashOffset=offset;
+    ctx.strokeStyle=edge.angle<0?"#cf3946":"#2168c5";
+    ctx.lineWidth=dense?1.45:1.85;
+    ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();
+    dashed=true;
+  }
+  if (dashed) {ctx.setLineDash([]);ctx.lineDashOffset=0;}
+}
+
 function panelTree(model,points,radius,patches=sheetPatches(model),preview=null) {
   const pieces=patches.map(patch=>{
     const {ids,owner,ink}=patch;
@@ -191,6 +263,7 @@ function paintFace(ctx,screen,ink,lighting,highlighted,dense,mask=lighting.mask,
     ctx.lineWidth=dense ? .8 : highlighted ? 1.7 : 1.15;
     ctx.stroke();
   }
+  if (ink) strokeFolds(ctx,screen,ink,dense);
   if (ink?.includes(boundaryInk)) {
     edgePath(ctx,screen,ink,boundaryInk);
     ctx.lineWidth=dense?1.7:2.1;
@@ -694,7 +767,7 @@ class FoldView {
   constructor(canvas) {
     this.canvas=canvas;
     this.paper=defaultMaterial;
-    this.display={nodes:true,shadows:true,dark:false};
+    this.display={nodes:true,shadows:true,dark:false,mv:false,angles:false,sides:false};
     this.guides=["","-2"].map(suffix=>({
       layer:document.getElementById("drag-guide"+suffix),
       line:document.getElementById("drag-line"+suffix),
@@ -706,7 +779,7 @@ class FoldView {
   reset() {
     [this.yaw,this.pitch]=this.model?.initialView || DEFAULT_PAPER_VIEW;
     this.zoom=this.model?.initialZoom || 1;
-    this.selected=null;this.secondary=null;this.hovered=null;this.target=null;this.inspected=null;
+    this.selected=null;this.secondary=null;this.hovered=null;this.target=null;this.inspected=this.hoveredFold=null;
     this.clearGuide();
     this.draw();
   }
@@ -755,6 +828,36 @@ class FoldView {
       if (Math.hypot(a[0]-b[0],a[1]-b[1])<=8.6) return free;
     }
     return nearest;
+  }
+  // Test the closest point ON the segment, including interpolated depth.
+  // Never pick a buried hinge through an unrelated panel.
+  pickCrease(edges,x,y,touch=false,previous=null) {
+    let best=null,distance=touch?11:7,z=-Infinity;
+    for (const edge of edges) {
+      const a=this.projected[edge.a-1], b=this.projected[edge.b-1];
+      const dx=b[0]-a[0],dy=b[1]-a[1],len2=dx*dx+dy*dy;
+      if (len2<9) continue;
+      const t=((x-a[0])*dx+(y-a[1])*dy)/len2;
+      if (t<=0 || t>=1) continue;
+      const u=a[0]+t*dx,v=a[1]+t*dy,d=Math.hypot(u-x,v-y),w=a[2]+t*(b[2]-a[2]);
+      const tied=Math.abs(d-distance)<.01 && Math.abs(w-z)<1e-7;
+      if (tied && best?.id===previous?.id) continue;
+      if (d>distance || (Math.abs(d-distance)<.01 && w<=z && !(tied && edge.id===previous?.id))) continue;
+      if (this.hiddenAt(edge,[u,v,w])) continue;
+      distance=d;z=w;best=edge;
+    }
+    return best;
+  }
+  hiddenAt(edge,p) {
+    const candidates=this.bands?.[Math.floor(p[0]/32)] || this.panels;
+    for (const f of candidates) {
+      if (f.patch.owner===edge.left || f.patch.owner===edge.right ||
+          p[0]<f.left || p[0]>f.right || p[1]<f.top || p[1]>f.bottom) continue;
+      const poly=f.screen;
+      for (let j=2;j<poly.length;j++)
+        if (this.behindTriangle(p,poly[0],poly[j-1],poly[j])) return true;
+    }
+    return false;
   }
   // Drawing patches are convex even when the source face is concave.
   // Compare interpolated depths at the pointer, not face centroids.
@@ -805,9 +908,54 @@ class FoldView {
     if (top) drawNode(projected[top-1],top-1);
     if (this.secondary) drawNode(projected[this.secondary-1],this.secondary-1);
   }
+  drawAngles(ctx,write,halfWidth,box,w,h) {
+    const dense=this.model.faces.length>LARGE_MODEL;
+    const focus=this.drive?.hovered || this.hoveredFold;
+    const active=new Set(this.drive?.selection.map(e=>e.id));
+    const labels=[];
+    for (const edge of this.folds.edges) {
+      const a=this.projected[edge.a-1],b=this.projected[edge.b-1],angle=edge.angle;
+      if (!Number.isFinite(angle) || Math.max(a[0],b[0])<0 || Math.min(a[0],b[0])>w ||
+          Math.max(a[1],b[1])<0 || Math.min(a[1],b[1])>h) continue;
+      const length=Math.hypot(b[0]-a[0],b[1]-a[1]);
+      const rank=edge.id===focus?.id?3:active.has(edge.id)?2:this.drive?.locks.has(edge.id)?1:0;
+      if (!rank && length<16) continue;
+      labels.push({edge,a,b,angle,length,rank});
+    }
+    labels.sort((x,y)=>y.rank-x.rank || Number(!!y.angle)-Number(!!x.angle) || y.length-x.length);
+    for (const {edge,a,b,angle,length,rank} of labels) {
+      const rounded=+angle.toFixed(rank===3?4:1);
+      const text=(!rounded && angle ? angle.toPrecision(2) :
+        (Math.abs(rounded)===180 && Math.abs(angle)<180?"≈":"")+rounded)+"°";
+      const color=!this.display.mv || !angle?"#34473f":angle<0?"#a32232":"#1453a3";
+      const width=halfWidth(text),priority=rank>0;
+      // The text sits on the fold, with a light halo to break the line.
+      // In a crowded projection let a hovered fold claim a nearby free spot.
+      for (const t of [.5,.35,.65]) {
+        const p=a.map((v,k)=>v+t*(b[k]-v)),[x,y]=p;
+        if (x<0 || x>w || y<0 || y>h || this.hiddenAt(edge,p)) continue;
+        // Equal zero labels overwhelm a dense, nearly flat pattern. Space
+        // those out independently of node markers and real measurements.
+        const space=dense && !priority && !angle ? Math.max(0,37-length*.5) : 0;
+        if (space && !box(x,y,space,space,0,4)) continue;
+        if (write(text,x,y,priority,false,color)) {
+          if (space) box(x,y,space,space,4);
+          break;
+        }
+        if (!priority) continue;
+        const offsets=[[0,-18],[0,18],[width+9,0],[-width-9,0]];
+        if (offsets.some(([u,v])=>{
+          if (!write(text,x+u,y+v,true,false,color)) return false;
+          ctx.save();ctx.strokeStyle=color;ctx.lineWidth=1;ctx.beginPath();
+          ctx.moveTo(x,y);ctx.lineTo(x+Math.sign(u)*6,y+Math.sign(v)*10);ctx.stroke();ctx.restore();
+          return true;
+        })) break;
+      }
+    }
+  }
   // Use the same one-based IDs and occlusion tests as crease and panel
   // selection. Labels are canvas ink, so they cannot intercept a drag.
-  drawIds(ctx,w,h) {
+  drawLabels(ctx,w,h) {
     const {projected,visible}=this, dense=this.model.faces.length>LARGE_MODEL;
     ctx.save();
     ctx.textAlign="center";ctx.textBaseline="middle";
@@ -830,24 +978,33 @@ class FoldView {
     }
     const inside=(x,y)=>x>=0 && x<=w && y>=0 && y<=h;
     const halfWidth=s=>s.length*(dense?2.9:3.2)+1;
-    const write=(label,x,y,focus,isFace)=>{
-      const half=halfWidth(label),ry=dense?5:6;
+    const write=(label,x,y,focus,isFace,color)=>{
+      const half=halfWidth(label)+(color && focus?3:0),ry=color && focus?8:dense?5:6;
       if (x<half || x>w-half || y<8 || y>h-8 || !box(x,y,half,ry,0,focus?2:3)) return false;
       box(x,y,half,ry,2);
-      ctx.fillStyle=isFace?(focus?"#164482":"#304f7c"):focus?"#075944":"#294f40";
+      if (color && focus) {
+        ctx.save();ctx.fillStyle="#fffef9";ctx.strokeStyle=color;ctx.lineWidth=1;
+        ctx.beginPath();ctx.roundRect(x-half,y-ry,half*2,ry*2,4);ctx.fill();ctx.stroke();ctx.restore();
+      }
+      ctx.fillStyle=color || (isFace?(focus?"#164482":"#304f7c"):focus?"#075944":"#294f40");
       ctx.strokeText(label,x,y);ctx.fillText(label,x,y);
       return true;
     };
     const priority=new Set([this.hovered,this.selected,this.secondary]);
     for (const edge of this.drive?.selection || []) {priority.add(edge.a);priority.add(edge.b);}
     const rest=[];
-    for (let i=0;i<projected.length;i++) {
+    if (this.showIds || this.display.nodes) for (let i=0;i<projected.length;i++) {
       const [x,y]=projected[i];
       if (!visible[i] || !inside(x,y)) continue;
       const active=priority.has(i+1);
       if (dense && !active && !this.fixed.has(i+1)) box(x,y,.6,.6,1);
       else box(x,y,4,4,2);
       if (!active) rest.push(i+1);
+      else if (!this.showIds && (i+1===this.hovered || i+1===this.selected || i+1===this.secondary)) {
+        const name=(this.fixed.has(i+1)?this.fixedPointLabel+" ":"")+"P"+(i+1);
+        const half=halfWidth(name)+3;
+        box(x+10+half,y-11,half,8,2);
+      }
     }
     const point=id=>{
       if (!visible[id-1]) return;
@@ -858,6 +1015,9 @@ class FoldView {
       if (dense && !focus) offsets.unshift([0,-10],[0,10]);
       for (const [u,v] of offsets) if (write(label,x+u,y+v,focus,false)) break;
     };
+    if (this.showIds) priority.forEach(point);
+    if (this.display.angles) this.drawAngles(ctx,write,halfWidth,box,w,h);
+    if (!this.showIds) {ctx.restore();return;}
     // A face may use several convex patches. Reuse the renderer's overlap
     // graph: only potentially covered patches need a depth test at the label.
     const labeled=new Set(),covered=new Set(),faces=[];
@@ -882,7 +1042,6 @@ class FoldView {
       if (place(center) || f.screen.some(place)) labeled.add(id);
     };
     if (focusFace) for (const f of faces) if (f.patch.owner===focusFace) face(f);
-    priority.forEach(point);
     // If a hovered face is smaller than its label, keep the nearby node
     // handle clear and connect the offset text to the visible patch.
     if (focusAnchor && !labeled.has(focusFace)) {
@@ -991,11 +1150,19 @@ class FoldView {
     if (this.meshModel!==model) {
       this.meshModel=model;
       this.patches=sheetPatches(model);
+      this.folds=this.hoveredFold=null;
       this.maskPoints=null;
       this.masks=null;
       this.topology=null;
     }
     const patches=this.patches;
+    if (this.display.mv || this.display.angles) {
+      this.folds??=creaseDisplay(model,patches);
+      this.folds.update(points,projected,this.drive,this.display.mv);
+    } else if (this.folds) {
+      this.folds.clear();
+      this.folds=null;
+    }
     // Light is fixed in model space. Only an accepted pose or model
     // change invalidates the projected masks, never a view rotation.
     if (this.display.shadows && this.maskPoints!==points) {
@@ -1034,10 +1201,21 @@ class FoldView {
     this.fixed=new Set(fixedNodes);
     this.visible=visibleNodes(this,projected,faces,radius);
     this.panels=faces;
-    paintSorted(ctx,model,points,eye,project,faces,radius,masks,large,this.panelPreview,this.paper);
-    this.drive?.renderCreases(ctx,faces);
+    // A dense sheet can have thousands of angle anchors. Only test
+    // occlusion against patches spanning the anchor’s screen column.
+    this.bands=null;
+    if (large && this.display.angles) {
+      const bands=this.bands=Array.from({length:Math.ceil(w/32)},()=>[]);
+      for (const f of faces) {
+        const end=Math.min(bands.length-1,Math.floor(f.right/32));
+        for (let i=Math.max(0,Math.floor(f.left/32));i<=end;i++) bands[i].push(f);
+      }
+    }
+    const paper=this.display.sides?this.twoSidedPaper:this.paper;
+    paintSorted(ctx,model,points,eye,project,faces,radius,masks,large,this.panelPreview,paper);
+    this.drive?.renderCreases(ctx);
     if (this.display.nodes) this.drawNodes(ctx,large);
-    if (this.showIds) this.drawIds(ctx,w,h);
+    if (this.showIds || this.display.angles) this.drawLabels(ctx,w,h);
     for (const guide of this.guides) if (guide.pointer) this.drawGuide(guide);
     // A compact triad uses the exact camera rotation of the mesh.
     const ox=38, oy=h-53, axes=[[1,0,0],[0,1,0],[0,0,1]];
