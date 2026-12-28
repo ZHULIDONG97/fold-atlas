@@ -6,7 +6,7 @@ const draftWords={
     build:"建模并进入仿真",edit:"编辑折痕图",begin:"逐点画出纸张外轮廓，也可以直接使用方纸。",
     boundary:"继续添加顶点，点回起点或选择“闭合轮廓”完成纸张。",
     crease:"点选两个端点或拖出一条直线来画折痕。端点会吸附到纸边和已有折痕上。",
-    end:"点选折痕终点。按 Esc 或点“撤销”取消起点。",
+    end:"点选折痕终点，点击纸外或按 Esc 取消。",
     outline:"纸张需要至少三个不共线的顶点。",self:"纸张的外轮廓不能自交或重叠。",
     outside:"请将整条折痕画在纸张内。",short:"请将两个端点分开。",
     onEdge:"这条线沿着纸边，请将折痕画在纸内。",duplicate:"这条折痕已经画过了。",
@@ -19,7 +19,7 @@ const draftWords={
     build:"Build & simulate",edit:"Edit crease pattern",begin:"Click around the paper outline, or start with square paper.",
     boundary:"Add corners, then click the first point or choose Close outline.",
     crease:"Click two endpoints or drag to draw a crease. Endpoints snap to edges and existing creases.",
-    end:"Choose the other endpoint. Press Esc or Undo to cancel the first point.",
+    end:"Choose the other endpoint. Click outside the paper or press Esc to cancel.",
     outline:"The outline needs at least three noncollinear corners.",self:"The paper outline crosses or overlaps itself.",
     outside:"Keep the whole crease inside the paper.",short:"Choose two distinct endpoints.",
     onEdge:"This line follows the paper edge. Draw a crease inside the sheet.",duplicate:"This crease is already drawn.",
@@ -44,7 +44,7 @@ class PatternEditor {
       if (e.key==="Enter" && !e.isComposing) {
         e.preventDefault();this.pointForm.requestSubmit();
       } else if (e.key==="Escape") {
-        e.preventDefault();this.hideEndpoint();this.error=null;this.update();this.canvas.focus({preventScroll:true});
+        e.preventDefault();this.cancelPick();
       }
     };
     this.pointFields.forEach(field=>{
@@ -101,22 +101,18 @@ class PatternEditor {
     this.save();
   }
   anchor() {return this.draft.closed?this.pending:this.draft.outline.at(-1);}
+  get unfinishedPick() {return !!this.pending || !!(this.endpoint && !this.endpoint.applied);}
   action(which) {
     this.error=null;
-    if (which==="undo" || which==="new") {
-      const invalidPick=this.endpoint && !this.endpoint.applied;
-      this.hideEndpoint();
-      if (which==="undo" && invalidPick) {this.update();return;}
-    } else if (!this.finishEndpoint()) return;
+    if (which==="undo" && this.unfinishedPick) {this.cancelPick();return;}
+    if (which==="undo" || which==="new") this.hideEndpoint();
+    else if (!this.finishEndpoint()) return;
     try {
       if (which==="square") this.change({outline:[[-2,-2],[2,-2],[2,2],[-2,2]],creases:[],closed:true});
       if (which==="close") {
         CreasePattern.checkOutline(this.draft.outline);this.change({...this.draft,closed:true});
       }
-      if (which==="undo") {
-        if (this.pending) this.pending=null;
-        else if (this.history.length) {this.draft=this.history.pop();this.save();}
-      }
+      if (which==="undo" && this.history.length) {this.draft=this.history.pop();this.save();}
       if (which==="new") this.change(this.empty());
       if (which==="build") {
         if (this.pending) {this.update();return;}
@@ -143,7 +139,7 @@ class PatternEditor {
       const action=button.dataset.action;button.textContent=words[action];
       button.hidden=(action==="square" && !!outline.length) || (action==="close" && (closed || !outline.length)) ||
         (action==="new" && !outline.length) || (action==="build" && !closed);
-      button.disabled=(action==="close" && outline.length<3) || (action==="undo" && !this.history.length && !this.pending) ||
+      button.disabled=(action==="close" && outline.length<3) || (action==="undo" && !this.history.length && !this.unfinishedPick) ||
         (action==="build" && !!this.pending);
     }
     const tip=closed?(this.pending?"end":"crease"):(outline.length?"boundary":"begin");
@@ -188,7 +184,18 @@ class PatternEditor {
     }
     return nearGrid?grid:p;
   }
+  pick(e) {
+    const p=this.snap(e);
+    // Keep edge snapping, including the larger touch tolerance, before testing the outline.
+    return this.draft.closed && !CreasePattern.inside(p,this.draft.outline) ? null : p;
+  }
   hideEndpoint() {this.endpoint=null;this.pointForm.hidden=true;}
+  cancelPick() {
+    this.hideEndpoint();
+    this.pending=null;this.press=null;this.hover=null;this.error=null;
+    this.canvas.focus({preventScroll:true});
+    this.update();
+  }
   applyEndpoint(p) {
     // Recompute this one pick against the original geometry. An edit and its pick share one Undo step.
     const edit=this.endpoint,{draft,start}=edit,outline=draft.outline;
@@ -215,7 +222,7 @@ class PatternEditor {
     }
     edit.applied=true;edit.point=p;this.error=null;
   }
-  finishEndpoint() {
+  finishEndpoint({repick=false}={}) {
     if (!this.endpoint) return true;
     const p=this.pointFields.map(f=>f.valueAsNumber);
     try {
@@ -223,7 +230,9 @@ class PatternEditor {
       if (bad>=0) {
         const field=this.pointFields[bad];field.setAttribute("aria-invalid","true");field.focus();throw Error("numbers");
       }
-      if (!this.endpoint.applied || p.some((v,i)=>v!==this.endpoint.point[i])) this.applyEndpoint(p);
+      // A new pick can replace a rejected endpoint. Still validate explicit coordinate edits.
+      const changed=p.some((v,i)=>v!==this.endpoint.point[i]);
+      if (changed || (!this.endpoint.applied && !repick)) this.applyEndpoint(p);
       this.hideEndpoint();this.error=null;this.update();return true;
     } catch (err) {this.error=err.message;this.update();return false;}
   }
@@ -233,15 +242,21 @@ class PatternEditor {
     }
     if (e.type==="pointerleave") {if (!this.press) {this.hover=null;this.draw();}return;}
     if (this.press && e.pointerId!==this.press.id) return;
-    if (e.type==="pointerdown") {
-      if (e.button!==0 || !this.finishEndpoint()) return;
-      const p=this.snap(e);
+    const down=e.type==="pointerdown";
+    if ((down && e.button!==0) || (e.type==="pointerup" && !this.press)) return;
+    let p=this.pick(e);
+    if (e.type==="pointermove") {this.hover=p;this.draw();return;}
+    // An outside click must be able to dismiss even an invalid coordinate field.
+    if (down && p && this.endpoint) {
+      const mesh=this.mesh;
+      if (!this.finishEndpoint({repick:this.draft.closed})) return;
+      if (mesh!==this.mesh) p=this.pick(e);
+    }
+    if (!p) {this.cancelPick();return;}
+    if (down) {
       this.canvas.focus({preventScroll:true});this.canvas.setPointerCapture(e.pointerId);
       this.press={id:e.pointerId,p,x:e.clientX,y:e.clientY};this.hover=p;this.draw();return;
     }
-    const p=this.snap(e);
-    if (e.type==="pointermove") {this.hover=p;this.draw();return;}
-    if (!this.press) return;
     const start=this.press;this.press=null;this.hover=e.pointerType==="touch"?null:p;this.error=null;
     const dragged=this.draft.closed && Math.hypot(e.clientX-start.x,e.clientY-start.y)>7;
     const lineStart=this.anchor() || (dragged?start.p:null);
@@ -252,7 +267,7 @@ class PatternEditor {
     this.update();
   }
   key(e) {
-    if (e.key==="Escape") {this.hideEndpoint();this.pending=null;this.error=null;this.update();}
+    if (e.key==="Escape") this.cancelPick();
     else if (e.key==="Enter" && this.endpoint) this.finishEndpoint();
     else if ((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==="z") this.action("undo");
     else if (e.key==="Enter" && !this.draft.closed) this.action("close");

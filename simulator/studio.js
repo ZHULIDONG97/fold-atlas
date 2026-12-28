@@ -176,10 +176,8 @@ function undoPose() {
   camera.points=points;
   contact=guard;
   if(previous.fromOrdinary && researchEnabled) setResearch(false);
-  else if(!researchEnabled) {
-    if(previous.model!==model) bindModel(previous.model,beta);
-  } else if(previous.model!==model) usePanelBasis(previous.model,beta,previous.locks);
-  else {
+  else if(previous.model!==model) usePanelBasis(previous.model,beta,previous.locks);
+  else if(researchEnabled) {
     drive.restore(previous.locks);
     rebuildCounter();
   }
@@ -521,12 +519,6 @@ function chooseSupport(tool) {
   delete canvas.dataset.cursor;
   labelSupports();showHint();camera.draw();
 }
-function bindModel(next,displacements) {
-  camera.model=model=next;
-  beta=displacements;
-  fixedNodes=FoldSolver.supportNodes(model);
-  rows=FoldSolver.constraints(model,null);
-}
 function rebuildCounter() {
   if(!researchEnabled || !model) return;
   measureMobility=FoldSolver.mobilityMeter(model,rows,{live:true,fixedCreases:drive.fixedCreases()});
@@ -534,7 +526,11 @@ function rebuildCounter() {
 }
 function usePanelBasis(next,displacements,locks) {
   camera.panelPreview=null;
-  bindModel(next,displacements);
+  camera.model=model=next;
+  beta=displacements;
+  fixedNodes=FoldSolver.supportNodes(model);
+  rows=FoldSolver.constraints(model,null);
+  if(!researchEnabled) return;
   const signs=drive.endpoints, controls=drive.driving?drive.selection:[];
   drive.activate(model,rows);
   drive.endpoints=signs;
@@ -578,20 +574,6 @@ function toggleSupport(kind,id) {
   usePanelBasis(next,FoldSolver.displacements(next,camera.points),[...drive.locks.values()]);
   finish();
 }
-// Ordinary mode pins the initial face at its current position and attitude.
-// Preserve both the live points and every undo pose in their own world frame.
-function releasePanels() {
-  for(const pose of poseHistory) if(pose.model.rootModel && !pose.lockOnly && !pose.panelOnly) {
-    const points=FoldSolver.coordinates(pose.model,pose.beta);
-    pose.model=FoldSolver.withFixedPanels(pose.model,points,[],true);
-    pose.beta=FoldSolver.displacements(pose.model,points);
-  }
-  if(!model?.rootModel) return;
-  const next=FoldSolver.withFixedPanels(model,camera.points,[],true);
-  bindModel(next,FoldSolver.displacements(next,camera.points));
-  showHint();
-}
-
 // A spectrum scan belongs only to the visible pose and the open notes.
 let scanFrame=0, spectrum;
 function clearSpectrum() {
@@ -735,14 +717,14 @@ function labelContact() {
   contactToggle.setAttribute("aria-checked",String(usesContact()));
 }
 function setContact(enabled) {
-  if(entry || enabled===usesContact()) return;
+  if(!model || entry || enabled===usesContact()) return;
   drive.endTurn();
   // Discard an unfinished correction before changing its collision rules.
-  // Keep the displayed pose, view and drawing intact.
+  // Keep the displayed pose and view intact.
   if(gesture || job || frame) finish();
   if(drive.command) drive.stop();
   try {
-    contact=enabled && model ? new FoldContact(model,camera.points,contactReference) : null;
+    contact=enabled ? new FoldContact(model,camera.points,contactReference) : null;
   } catch {
     // A drag with contact off may have left panels intersecting.
     showHint("contactInvalid");
@@ -758,9 +740,7 @@ function setContact(enabled) {
     if(drive.note==="contact") drive.editing=false;
     drive.notice();drive.update();
   }
-  if(editor.active) {
-    if(!enabled && editor.error==="overlap") {editor.error=null;editor.update();}
-  } else showHint();
+  showHint();
 }
 function openEditor() {
   finish();
@@ -768,7 +748,7 @@ function openEditor() {
   model=null;contact=null;contactReference=null;camera.model=null;camera.drawPattern=()=>editor.draw();
   labelContact();syncResearch();
   clearPoseHistory();
-  editButton.hidden=undoButton.hidden=idToggle.hidden=true;
+  editButton.hidden=undoButton.hidden=idToggle.hidden=contactToggle.hidden=true;
   document.getElementById("reset").hidden=true;document.getElementById("export").hidden=true;
   editor.open();
 }
@@ -797,7 +777,7 @@ function activateModel(next,reset=false,{flat=false,keepView=false}={}) {
   startFlat=flat;
   model=next;contact=nextContact;contactReference=reference;
   document.getElementById("reset").hidden=false;document.getElementById("export").hidden=false;
-  editButton.hidden=undoButton.hidden=idToggle.hidden=false;labelDrawingEntry();labelContact();
+  editButton.hidden=undoButton.hidden=idToggle.hidden=contactToggle.hidden=false;labelDrawingEntry();labelContact();
   canvas.setAttribute("aria-label",textByLanguage[language].canvas);
   fixedNodes=FoldSolver.supportNodes(model);
   rows=FoldSolver.constraints(model,null);
@@ -839,7 +819,7 @@ function* dragSteps(node,target,edit) {
   const input=drag.input ??= FoldSolver.dragInput(model,rows,node,second?.node,researchEnabled);
   if(!input.direction) {
     const held=[node,second?.node].find(id=>id && !model.masterRows[id-1].index.length);
-    if(researchEnabled && held) showHint("dependent",held);
+    if(held) showHint("dependent",held);
     return false;
   }
   // A lock follows the last accepted panel frame, never an LM trial.
@@ -1580,9 +1560,9 @@ function setResearch(enabled) {
   if(gesture || job) finish();
   researchEnabled=enabled;
   if(!researchEnabled) {
-    releasePanels();
+    // Pins belong to the sheet in both modes. Only angle holds are research-only.
     for(let i=poseHistory.length-1;i>=0;i--) {
-      if(poseHistory[i].lockOnly || poseHistory[i].panelOnly) poseHistory.splice(i,1);
+      if(poseHistory[i].lockOnly) poseHistory.splice(i,1);
       else poseHistory[i].locks=[];
     }
     undoButton.disabled=!poseHistory.length;

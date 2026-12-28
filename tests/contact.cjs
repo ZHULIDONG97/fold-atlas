@@ -251,7 +251,9 @@ function studio(storage,clockStep=15,hash="") {
       change(value) { this.value=value; for (const f of listeners.change||[]) f(); },
       click() { for (const f of listeners.click||[]) f(); },
       pointer(type,x,y,pointerId=1,pointerType="mouse") {
-        for (const f of listeners[type]||[]) f({button:0,pointerId,pointerType,clientX:x,clientY:y,preventDefault:noop});
+        const e={type,button:0,pointerId,pointerType,clientX:x,clientY:y,preventDefault:noop,
+          stopImmediatePropagation(){this.stopped=true;}};
+        for(const f of listeners[type]||[]) {f(e);if(e.stopped) break;}
       },
       clientWidth:1440,clientHeight:900,getBoundingClientRect:()=>({left:0,top:0}),
       dataset:{},style:{},elements:{x:{},y:{}},parentElement:{dataset:{},style:{},classList:{add:noop,remove:noop}},
@@ -262,6 +264,13 @@ function studio(storage,clockStep=15,hash="") {
     };
   }
   const doc={getElementById:id=>nodes[id]??=element(),querySelector:element,createElement:element,documentElement:{}};
+  const endpoint=doc.getElementById("endpoint-editor");
+  endpoint.querySelector=element;
+  for(const axis of ["x","y"]) {
+    const field=endpoint.elements[axis]=element();
+    Object.defineProperty(field,"valueAsNumber",{get:()=>field.value===""?NaN:Number(field.value)});
+    field.removeAttribute=key=>field.setAttribute(key,"");
+  }
   doc.getElementById("research-notes").hidden=true;
   doc.getElementById("paper-menu").hidden=true;
   Object.assign(doc.getElementById("model"),{options:[],value:"tray"});
@@ -1478,7 +1487,11 @@ test("a pin holds its current coordinates during a drive and has an independent 
   nodes.undo.click();settle();assert.ok(camera.fixed.has(5));
   assert.equal(d.kind(hold),1);
   nodes["research-toggle"].click();settle();
-  assert.deepEqual(camera.fixed,new Set([1,2,3,4]));
+  assert.deepEqual(camera.fixed,new Set([1,2,3,4,5]));
+  assert.equal(d.locks.size,0);assert.deepEqual(camera.points[4],original[4]);
+  nodes["research-toggle"].click();settle();
+  assert.equal(nodes["mobility-value"].textContent,"3");
+  assert.deepEqual([...camera.model.nodePins],[5]);assert.equal(d.locks.size,0);
 });
 
 test("pin mode preserves real drags and cancellations without adding supports",()=>{
@@ -1512,8 +1525,13 @@ test("point support models allow releasing and repinning their original anchor",
   assert.notDeepEqual(moved[anchor-1],before[anchor-1]);
   assert.equal(nodes["mobility-value"].textContent,"5");
   nodes["research-toggle"].click();settle();
+  assert.equal(camera.fixed.size,0);assert.equal(camera.points,moved);
+  nodes["research-toggle"].click();settle();
+  assert.equal(camera.fixed.size,0);
+  nodes["fix-panel"].click();tapPin(app,anchor);
   assert.deepEqual([...camera.fixed],[anchor]);
-  assert.equal(camera.points,moved);
+  nodes["research-toggle"].click();settle();
+  assert.deepEqual([...camera.fixed],[anchor]);
   assert.deepEqual(camera.model.origin[anchor-1],moved[anchor-1]);
 });
 
@@ -1544,7 +1562,8 @@ test("panel and crease fixing stay active over multiple taps, including simultan
     crease.click();assert.equal(d.form.hidden,true);
     nodes["research-toggle"].click();
     assert.equal(crease.getAttribute("aria-pressed"),"false");
-    assert.equal(d.locks.size,0);assert.deepEqual(pins(),[]);
+    assert.equal(d.locks.size,0);assert.deepEqual(pins(),[4,3]);
+    assert.equal(camera.drive,null);assert.equal(camera.points,before);
   }
 });
 
@@ -1574,7 +1593,7 @@ test("support tools pin the current pose, distinguish locks in the count and und
   nodes.undo.click();settle();assert.equal(d.locks.size,0);
 });
 
-test("changing several pins neither redefines rest lengths nor revives supports in ordinary mode",()=>{
+test("changing several pins preserves rest lengths and each pin edit can be undone in ordinary mode",()=>{
   const app=driveStudio(), {camera,drive:d,nodes,aim,settle}=app;
   const initial=camera.points, original=camera.model;
   for(const id of [2,3,4,5]) {
@@ -1586,13 +1605,18 @@ test("changing several pins neither redefines rest lengths nor revives supports 
   assert.equal(camera.model.free,0);
   pickSupport(app,"fix-panel",2);assert.equal(nodes["mobility-value"].textContent,"1");
   d.select(d.edges[0]);aim(13,true);assert.equal(d.locks.size,1);
-  const moved=camera.points;
+  const moved=camera.points,pinned=camera.model;
   nodes["research-toggle"].click();settle();
-  assert.equal(camera.model,original);assert.equal(camera.points,moved);assert.equal(d.locks.size,0);
+  assert.equal(camera.model,pinned);assert.equal(camera.points,moved);assert.equal(d.locks.size,0);
   nodes.undo.click();settle();
-  assert.equal(camera.model,original);assert.equal(camera.drive,null);
+  assert.equal(camera.model,pinned);assert.equal(camera.drive,null);
   for(const [i,p] of initial.entries()) assert.ok(Math.hypot(...p.map((v,k)=>v-camera.points[i][k]))<1e-12);
-  assert.ok(nodes.undo.disabled);
+  for(const panels of [[2,3,4,5],[2,3,4],[2,3],[2],[]]) {
+    nodes.undo.click();settle();
+    assert.deepEqual([...(camera.model.fixedPanels || [])],panels);
+    assert.equal(camera.drive,null);assert.equal(d.locks.size,0);
+  }
+  assert.equal(camera.model,original);assert.ok(nodes.undo.disabled);
 });
 
 test("contact locks the full-precision reached angle without sweeping toward a rejected target",()=>{
@@ -1818,6 +1842,105 @@ test("the same crease can be fixed for mobility and locked for motion independen
   d.toggleFixedCrease(edge);check(false,false);
 });
 
+test("a replacement panel stays pinned during ordinary dragging, entry refinement and reset undo",()=>{
+  const app=driveStudio(),{nodes,camera,drive:d,settle}=app;
+  const original=camera.model;
+  pickSupport(app,"fix-panel",1);
+  pickSupport(app,"fix-panel",3);
+  const supported=camera.model, pins=new Set([2,3,7,8]), start=camera.points;
+  const changeMode=()=>{nodes["research-toggle"].click();settle();};
+  const checkPins=()=>{
+    assert.equal(camera.model,supported);
+    assert.deepEqual(camera.fixed,pins);
+    for(const id of pins) assert.deepEqual(camera.points[id-1],start[id-1]);
+  };
+  changeMode();checkPins();
+  assert.equal(camera.drive,null);assert.equal(camera.points,start);
+  const [x,y]=camera.projected[0];
+  app.correctToward(1,[x+12,y+8]);
+  assert.notDeepEqual(camera.points[0],start[0]);checkPins();
+  const moved=camera.points;
+  changeMode();checkPins();
+  assert.equal(camera.drive,d);assert.equal(nodes["mobility-value"].textContent,"4");
+  assert.ok(S.edgeError(camera.model,camera.points)<1e-9);
+  assert.deepEqual([...camera.model.fixedPanels],[3]);
+  changeMode();checkPins();
+  const refined=camera.points;
+  nodes.reset.click();settle();
+  assert.equal(camera.model,original);
+  assert.deepEqual(camera.fixed,new Set([1,2,3,4]));
+  nodes.undo.click();settle();checkPins();
+  assert.deepEqual(camera.points,refined);assert.equal(camera.drive,null);
+  if(refined!==moved) {nodes.undo.click();settle();checkPins();assert.deepEqual(camera.points,moved);}
+  nodes.undo.click();settle();checkPins();assert.deepEqual(camera.points,start);
+  nodes.undo.click();settle();
+  assert.equal(camera.fixed.size,0);assert.equal(camera.drive,null);
+  nodes.undo.click();settle();
+  assert.equal(camera.model,original);assert.ok(nodes.undo.disabled);
+});
+
+test("cancelling a checker refinement or undoing it leaves the chosen support in use",()=>{
+  const app=studio(undefined,15), {nodes,camera,canvas}=app;
+  canvas.clientWidth=1000;canvas.clientHeight=800;
+  nodes.model.change("checker");
+  const toggle=nodes["research-toggle"];
+  toggle.click();settleEntry(app);
+  pickSupport(app,"fix-panel",camera.model.fixedFace);
+  pickSupport(app,"fix-panel",4);
+  const fixed=new Set(camera.model.faces[3]), start=camera.points;
+  assert.deepEqual(camera.fixed,fixed);
+  toggle.click();
+  const [x,y]=camera.projected[132];
+  app.correctToward(133,[x,y+1]);
+  const moved=camera.points;
+  assert.notDeepEqual(moved[132],start[132]);
+  assert.ok(S.edgeError(camera.model,moved)<=1e-4);
+  const check=()=>{
+    assert.equal(camera.drive,null);
+    assert.ok(nodes["research-panel"].hidden);
+    assert.deepEqual(camera.fixed,fixed);
+    assert.deepEqual(camera.points,moved);
+    for(const id of fixed) assert.deepEqual(camera.points[id-1],start[id-1]);
+  };
+  check();
+  toggle.click();app.tick();
+  assert.equal(nodes["research-panel"].getAttribute("aria-busy"),"true");
+  app.key("Escape");settleEntry(app);check();
+  toggle.click();settleEntry(app);
+  assert.ok(camera.drive);assert.deepEqual(camera.fixed,fixed);
+  assert.ok(S.edgeError(camera.model,camera.points)<1e-9);
+  nodes.undo.click();settleEntry(app);check();
+});
+
+test("a mix of individual pins and a panel survives mode changes on a drawn sheet",()=>{
+  const app=driveStudio(),{camera,nodes,settle}=app;
+  nodes["edit-pattern"].click();
+  app.editor.change(flapPattern());
+  app.editor.action("build");settle();
+  const original=camera.model;
+  const other=original.faces.findIndex((_,i)=>i+1!==original.fixedFace)+1;
+  pickSupport(app,"fix-panel",original.fixedFace);
+  pickSupport(app,"fix-panel",other);
+  const single=original.vertices.findIndex((_,i)=>!camera.fixed.has(i+1))+1;
+  nodes["fix-panel"].click();tapPin(app,single);
+  const pinned=camera.model, expected=new Set([...original.faces[other-1],single]);
+  assert.deepEqual(camera.fixed,expected);
+  const count=nodes["mobility-value"].textContent;
+  for(let i=0;i<4;i++) {
+    nodes["research-toggle"].click();settle();
+    assert.equal(camera.model,pinned);
+    assert.deepEqual(camera.fixed,expected);
+    assert.deepEqual([...pinned.nodePins],[single]);
+    assert.deepEqual([...pinned.fixedPanels],[other]);
+    assert.equal(nodes["fix-panel"].getAttribute("aria-pressed"),"false");
+    if(i%2) assert.equal(nodes["mobility-value"].textContent,count);
+    else assert.equal(camera.drive,null);
+  }
+  nodes["initial-flat"].click();settle();
+  assert.equal(camera.model,original);
+  assert.deepEqual(camera.fixed,new Set(original.faces[original.fixedFace-1]));
+});
+
 test("a released initial panel moves freely, can be pinned again and keeps its pose on exit",()=>{
   const app=driveStudio(), {camera,nodes,drive:d,aim,settle}=app;
   const start=camera.points, projections=camera.projected.map(v=>v.slice());
@@ -1848,13 +1971,18 @@ test("a released initial panel moves freely, can be pinned again and keeps its p
   pin(1);assert.equal(camera.fixed.size,0);
   nodes["research-toggle"].click();settle();
   assert.equal(camera.points,folded);
-  assert.equal(camera.model.fixedFace,1);
-  assert.deepEqual(camera.fixed,new Set(camera.model.faces[0]));
-  nodes.undo.click();settle();
+  assert.equal(camera.model.fixedFace,null);assert.equal(camera.fixed.size,0);
+  const undo=()=>{nodes.undo.click();settle();assert.equal(camera.drive,null);};
+  const anchor=camera.model.faces[0],other=camera.model.faces[2];
+  undo();assert.deepEqual(camera.fixed,new Set(anchor));
+  undo();assert.deepEqual(camera.fixed,new Set([...anchor,...other]));
+  undo();assert.deepEqual(camera.fixed,new Set(other));assert.equal(camera.points,folded);
+  undo();assert.deepEqual(camera.fixed,new Set(other));
   for(const [i,p] of moved.entries()) assert.ok(Math.hypot(...p.map((v,k)=>v-camera.points[i][k]))<1e-10);
-  nodes.undo.click();settle();
+  undo();assert.equal(camera.fixed.size,0);
+  undo();assert.equal(camera.fixed.size,0);
   for(const [i,p] of start.entries()) assert.ok(Math.hypot(...p.map((v,k)=>v-camera.points[i][k]))<1e-10);
-  assert.ok(nodes.undo.disabled);
+  undo();assert.deepEqual(camera.fixed,new Set(anchor));assert.ok(nodes.undo.disabled);
 });
 
 test("moving the only support preserves internal mechanisms including the last Miura and eggbox faces",()=>{
@@ -1944,9 +2072,10 @@ test("support chips stay independent across reset, undo and normal mode",()=>{
   fix.click();assert.ok(d.tags.hidden && d.fixedTags.hidden);
   assert.equal(nodes["mobility-value"].textContent,"4");
   nodes["research-toggle"].click();settle();
-  assert.match(nodes.hint.textContent,/金色方点/);
-  assert.deepEqual(camera.fixed,new Set(camera.model.faces[0]));
+  assert.match(nodes.hint.textContent,/未固定节点/);
+  assert.equal(camera.fixed.size,0);
   nodes["research-toggle"].click();settle();
+  assert.equal(camera.fixed.size,0);
   assert.equal(nodes["mobility-value"].textContent,"4");
   assert.ok(d.tags.hidden && d.fixedTags.hidden);
 });
@@ -2614,22 +2743,120 @@ test("the contact switch starts off, remembers the choice and keeps the current 
   assert.equal(studio(storage).guard(),null);
 });
 
-test("the switch works in the drawing editor and contact applies when the drawing is built",()=>{
+function drawingStudio() {
+  const app=studio(undefined,15,"#draw"), {editor,canvas}=app;
+  canvas.getContext("2d").measureText=()=>({width:64});
+  const point=(type,[x,y],device)=>{
+    const {cx,cy,scale}=editor.transform();
+    canvas.pointer("pointer"+type,cx+x*scale,cy-y*scale,1,device);
+  };
+  const draw=(a,b=a,device="mouse")=>{
+    point("down",a,device);point("move",b,device);point("up",b,device);
+  };
+  return {...app,point,draw};
+}
+
+test("off-sheet clicks dismiss crease picks without editing the sheet or consuming undo",()=>{
+  const {editor:e,draw,nodes}=drawingStudio();
+  e.action("square");
+  const square=e.draft;
+  draw([3,0]);
+  assert.ok(e.pointForm.hidden && !e.error && !e.pending);
+  draw([-2,0]);draw([2,0]);
+  const drawn=e.draft, mesh=e.mesh, depth=e.history.length;
+  assert.equal(drawn.creases.length,1);
+  draw([0,-2]);
+  assert.ok(e.pending);
+  assert.match(nodes.hint.textContent,/纸外/);
+  draw([0,2.5]);
+  assert.ok(e.pointForm.hidden && !e.error && !e.pending && !e.press && !e.hover);
+  assert.equal(e.draft,drawn);assert.equal(e.mesh,mesh);assert.equal(e.history.length,depth);
+  draw([0,-2]);draw([0,2]);
+  assert.equal(e.draft.creases.length,2);
+  draw([3,0]);
+  e.action("undo");assert.equal(e.draft,drawn);
+  e.action("undo");assert.equal(e.draft,square);
+});
+
+test("off-sheet drags cancel on either end, while touch and mouse still snap to the paper edge",()=>{
+  for(const device of ["mouse","touch"]) {
+    const {editor:e,draw,point}=drawingStudio();
+    e.action("square");
+    const square=e.draft;
+    draw([-2,0],[3,0],device);draw([-3,0],[1,0],device);
+    assert.ok(e.pointForm.hidden && !e.error && !e.pending);
+    assert.equal(e.draft,square);
+    point("down",[-2,0],device);point("move",[3,0],device);
+    assert.ok(e.press && !e.hover);
+    const margin=(device==="touch"?13:8)/e.transform().scale;
+    point("up",[2+margin,0],device);
+    assert.deepEqual(e.draft.creases,[[[-2,0],[2,0]]]);
+  }
+});
+
+test("a concave outline accepts free corners, treats its notch as outside and rejects chords across it",()=>{
+  const {editor:e,draw}=drawingStudio();
+  const corners=[[-2,-2],[2,-2],[2,0],[0,0],[0,2],[-2,2]];
+  for(const p of corners) draw(p);
+  draw(corners[0]);
+  assert.ok(e.draft.closed);
+  draw([1,1]);
+  assert.ok(!e.error && !e.pending && e.pointForm.hidden);
+  draw([-1,2]);draw([2,-1]);
+  assert.equal(e.error,"outside");
+  draw([1,1]);
+  assert.ok(!e.error && !e.pending && e.pointForm.hidden);
+  draw([-1,2]);draw([2,-1]);
+  e.action("undo");
+  assert.ok(!e.pending && !e.error && e.draft.closed);
+  draw([-1,2]);draw([2,-1]);
+  draw([-1,-2]);
+  assert.deepEqual(e.draft.creases,[[[-1,2],[-1,-2]]]);
+});
+
+test("Escape and clicking off the sheet cancel invalid coordinate edits in one step",()=>{
+  const {editor:e,draw}=drawingStudio();
+  e.action("square");
+  for(const method of ["outside","field","canvas"]) {
+    draw([-2,0]);
+    e.pointFields[0].value="3";
+    assert.equal(e.finishEndpoint(),false);
+    assert.equal(e.error,"outside");
+    if(method==="outside") draw([3,0]);
+    else if(method==="field") e.pointForm.onkeydown({key:"Escape",preventDefault(){}});
+    else e.key({key:"Escape",preventDefault(){}});
+    assert.ok(!e.pending && !e.endpoint && !e.error && e.pointForm.hidden);
+  }
+  draw([-2,0],[2,0]);
+  e.pointFields[1].value="3";
+  draw([0,3]);
+  assert.deepEqual(e.draft.creases,[[[-2,0],[2,0]]]);
+  assert.ok(e.pointForm.hidden && !e.error);
+});
+
+test("panel contact is available only in simulation and keeps its setting across drawing",()=>{
   const app=studio(), {toggle,editor,nodes}=app;
+  assert.equal(toggle.hidden,false);
+  toggle.click();
   nodes["edit-pattern"].click();
+  assert.equal(toggle.hidden,true);
   editor.action("square");
   const draft=editor.draft;
-  toggle.click();
   assert.equal(app.guard(),null);
-  assert.equal(editor.draft,draft);
-  assert.equal(toggle.getAttribute("aria-checked"),"true");
+  nodes.language.click();
+  assert.equal(toggle.hidden,true);
   editor.action("build");
-  assert.ok(!editor.active && app.guard());
-  nodes["edit-pattern"].click();
+  assert.ok(!editor.active && !toggle.hidden && app.guard());
   toggle.click();
+  nodes["edit-pattern"].click();
+  assert.equal(toggle.hidden,true);
   editor.action("build");
-  assert.ok(!editor.active && !app.guard());
+  assert.ok(!editor.active && !toggle.hidden && !app.guard());
   assert.equal(editor.draft,draft);
+  const direct=studio(undefined,15,"#draw");
+  assert.equal(direct.toggle.hidden,true);
+  direct.nodes.model.change("tray");
+  assert.equal(direct.toggle.hidden,false);
 });
 
 test("turning contact off restores free crossing and an intersecting pose cannot silently re-enable it",()=>{
@@ -3269,9 +3496,9 @@ test("a support hit and a later push on a different arm share one drag step",()=
 
 test("touch drags can bring a flat drawing into contact and continue folding both flaps",()=>{
   const app=studio(undefined,.001), {camera,editor,canvas}=app;
+  app.toggle.click();
   app.nodes["edit-pattern"].click();
   editor.change(flapPattern());
-  app.toggle.click();
   editor.action("build");
   assert.ok(!editor.active && app.guard());
   camera.yaw=0;camera.pitch=.24;camera.draw();
